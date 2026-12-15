@@ -1,0 +1,115 @@
+// Adapted from neodragon-demo's VideoWriter.kt (https://github.com/AbrahamPaulJ/neodragon-demo),
+// Copyright (c) 2026, the neodragon-demo contributors, BSD-3-Clause-Clear (docs/THIRD_PARTY.md).
+// Changes: streams frames one at a time instead of taking a list; the gallery copy is separate.
+package com.vidzy.app.engine
+
+import android.content.ContentValues
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Rect
+import android.media.MediaCodec
+import android.media.MediaCodecInfo
+import android.media.MediaFormat
+import android.media.MediaMuxer
+import android.net.Uri
+import android.provider.MediaStore
+import com.vidzy.app.log.L
+import java.io.File
+
+/**
+ * H.264 MP4 through MediaCodec with an input Surface: frames are drawn onto the encoder's
+ * surface, so the driver does RGB→YUV. Presentation times are written as an exact 1/fps cadence
+ * (with a Surface input the codec stamps frames with their submit time otherwise).
+ */
+class VideoEncoder(private val out: File, private val w: Int, private val h: Int, private val fps: Int) {
+    private val codec: MediaCodec
+    private val surface: android.view.Surface
+    private val muxer: MediaMuxer
+    private var track = -1
+    private var muxing = false
+    private var outFrame = 0L
+    private val info = MediaCodec.BufferInfo()
+    private val dst = Rect(0, 0, w, h)
+
+    init {
+        require(w % 2 == 0 && h % 2 == 0) { "odd frame size ${w}x$h" }
+        out.parentFile?.mkdirs()
+        val fmt = MediaFormat.createVideoFormat("video/avc", w, h).apply {
+            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+            setInteger(MediaFormat.KEY_BIT_RATE, (w * h * fps * 0.15).toInt())
+            setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+        }
+        codec = MediaCodec.createEncoderByType("video/avc")
+        codec.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+        surface = codec.createInputSurface()
+        codec.start()
+        muxer = MediaMuxer(out.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+    }
+
+    fun add(bmp: Bitmap) {
+        val canvas = surface.lockCanvas(dst)
+        canvas.drawBitmap(bmp, null, dst, null)
+        surface.unlockCanvasAndPost(canvas)
+        drain(false)
+    }
+
+    fun finish() {
+        try {
+            codec.signalEndOfInputStream()
+            drain(true)
+        } finally { release() }
+    }
+
+    fun abort() { runCatching { release() }; out.delete() }
+
+    private fun release() {
+        runCatching { codec.stop() }; runCatching { codec.release() }; runCatching { surface.release() }
+        if (muxing) runCatching { muxer.stop() }
+        runCatching { muxer.release() }
+        muxing = false
+    }
+
+    private fun drain(end: Boolean) {
+        while (true) {
+            val idx = codec.dequeueOutputBuffer(info, 10_000L)
+            when {
+                idx == MediaCodec.INFO_TRY_AGAIN_LATER -> if (!end) return
+                idx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                    track = muxer.addTrack(codec.outputFormat); muxer.start(); muxing = true
+                }
+                idx >= 0 -> {
+                    val buf = codec.getOutputBuffer(idx)!!
+                    if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) info.size = 0
+                    if (info.size > 0 && muxing) {
+                        buf.position(info.offset); buf.limit(info.offset + info.size)
+                        info.presentationTimeUs = outFrame * 1_000_000L / fps
+                        outFrame++
+                        muxer.writeSampleData(track, buf, info)
+                    }
+                    codec.releaseOutputBuffer(idx, false)
+                    if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) return
+                }
+            }
+        }
+    }
+}
+
+/** Copies a finished video into the gallery (Movies/Vidzy). */
+object Gallery {
+    fun save(ctx: Context, video: File): Uri {
+        val values = ContentValues().apply {
+            put(MediaStore.Video.Media.DISPLAY_NAME, video.name)
+            put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+            put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/Vidzy")
+            put(MediaStore.Video.Media.IS_PENDING, 1)
+        }
+        val r = ctx.contentResolver
+        val uri = r.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values) ?: error("MediaStore refused the entry")
+        r.openOutputStream(uri).use { os -> video.inputStream().use { it.copyTo(os!!) } }
+        values.clear(); values.put(MediaStore.Video.Media.IS_PENDING, 0)
+        r.update(uri, values, null, null)
+        L.i("video", "saved ${video.name} to gallery (${video.length() shr 10} KB)")
+        return uri
+    }
+}

@@ -1,0 +1,137 @@
+package com.vidzy.app.ui
+
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.background
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.BugReport
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Memory
+import androidx.compose.material.icons.rounded.Movie
+import androidx.compose.material.icons.rounded.Speed
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.vidzy.app.Jobs
+import com.vidzy.app.Nav
+import com.vidzy.app.Tab
+
+private val tabIcons: Map<Tab, ImageVector> = mapOf(
+    Tab.CREATE to Icons.Rounded.Movie, Tab.MODELS to Icons.Rounded.Memory,
+    Tab.BENCH to Icons.Rounded.Speed, Tab.REPORTS to Icons.Rounded.BugReport,
+)
+
+/** Background, the current tab, a message banner and the bottom bar. */
+@Composable
+fun AppRoot() {
+    Box(Modifier.fillMaxSize().background(C.Bg)) {
+        SpaceBackground(Modifier.fillMaxSize())
+        Column(Modifier.fillMaxSize().systemBarsPadding()) {
+            Box(Modifier.weight(1f)) {
+                AnimatedContent(Nav.tab, transitionSpec = { fadeIn() togetherWith fadeOut() }, label = "tab") { t ->
+                    when (t) {
+                        Tab.CREATE -> CreateScreen()
+                        Tab.MODELS -> ModelsScreen()
+                        Tab.BENCH -> BenchScreen()
+                        Tab.REPORTS -> ReportsScreen()
+                    }
+                }
+                Jobs.message?.let { MessageBanner(it, Modifier.align(Alignment.TopCenter)) }
+            }
+            BottomBar()
+        }
+    }
+}
+
+@Composable
+private fun MessageBanner(text: String, modifier: Modifier) {
+    Row(modifier.padding(12.dp).fillMaxWidth().glass(RoundedCornerShape(18.dp), strong = true).padding(14.dp),
+        verticalAlignment = Alignment.CenterVertically) {
+        Text(text, color = C.Text, fontSize = 14.sp, modifier = Modifier.weight(1f))
+        Icon(Icons.Rounded.Close, "סגירה", tint = C.Sub, modifier = Modifier.size(22.dp).pressable { Jobs.message = null })
+    }
+}
+
+@Composable
+private fun BottomBar() {
+    Row(Modifier.padding(horizontal = 14.dp, vertical = 8.dp).fillMaxWidth().height(64.dp)
+        .glass(CircleShape, strong = true).padding(6.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+        for (t in Tab.entries) {
+            val on = t == Nav.tab
+            Column(Modifier.weight(1f).fillMaxHeight().clip(CircleShape)
+                .background(if (on) C.Text else C.veil(0))
+                .pressable { Nav.go(t) },
+                horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
+                Icon(tabIcons.getValue(t), null, tint = if (on) C.OnPrimary else C.Sub, modifier = Modifier.size(22.dp))
+                Text(t.he, color = if (on) C.OnPrimary else C.Sub, fontSize = 11.sp,
+                    fontWeight = if (on) FontWeight.Bold else FontWeight.Medium)
+            }
+        }
+    }
+}
+
+/** Shared progress card for whatever job is running, shown on the screen that started it. */
+@Composable
+fun JobCard(modifier: Modifier = Modifier) {
+    val s = Jobs.active ?: return
+    Section(modifier, title = s.kind.he) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            ProgressRing(s.fraction, Modifier.size(64.dp), stroke = 6.dp) {
+                Text("${(s.fraction * 100).toInt()}%", color = C.Text, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+            }
+            Spacer(Modifier.width(14.dp))
+            Column(Modifier.weight(1f)) {
+                if (s.count > 1) Text("ריצה ${s.index + 1} מתוך ${s.count}", color = C.Sub, fontSize = 12.sp)
+                Text(s.detail.ifBlank { s.step }, color = C.Text, fontSize = 14.sp, maxLines = 2)
+                ElapsedText(s.startedAt)
+            }
+        }
+        Spacer(Modifier.height(10.dp))
+        SoftButton("ביטול", Modifier.fillMaxWidth(), icon = Icons.Rounded.Close) { Jobs.cancel() }
+    }
+}
+
+@Composable
+fun ElapsedText(since: Long) {
+    val now = rememberNow()
+    Text("זמן: " + Fmt.ms(now - since), color = C.Faint, fontSize = 12.sp)
+}
+
+@Composable
+fun rememberNow(periodMs: Long = 1000): Long {
+    val state = androidx.compose.runtime.produceState(System.currentTimeMillis()) {
+        while (true) { kotlinx.coroutines.delay(periodMs); value = System.currentTimeMillis() }
+    }
+    return state.value
+}
+
+/** Standard screen frame: title, then scrolling content with room for the bottom bar. */
+@Composable
+fun Screen(title: String, onBack: (() -> Unit)? = null, actions: @Composable RowScope.() -> Unit = {},
+           content: @Composable ColumnScope.() -> Unit) {
+    Column(Modifier.fillMaxSize()) {
+        TopBar(title, onBack, actions)
+        Column(Modifier.fillMaxSize().verticalScrollable().padding(horizontal = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)) {
+            content()
+            Spacer(Modifier.height(16.dp))
+        }
+    }
+}
+
+@Composable
+fun Modifier.verticalScrollable(): Modifier =
+    this.verticalScroll(androidx.compose.foundation.rememberScrollState())

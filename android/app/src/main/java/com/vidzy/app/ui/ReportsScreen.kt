@@ -1,0 +1,256 @@
+package com.vidzy.app.ui
+
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.DeleteSweep
+import androidx.compose.material.icons.rounded.IosShare
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.vidzy.app.Jobs
+import com.vidzy.app.Nav
+import com.vidzy.app.Prefs
+import com.vidzy.app.log.*
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+
+private enum class Pane(val he: String) { RUNS("ריצות"), CRASHES("קריסות"), LOG("לוג"), SETTINGS("הגדרות") }
+
+@Composable
+fun ReportsScreen() {
+    val ctx = LocalContext.current
+    var pane by rememberSaveable { mutableStateOf(Pane.RUNS) }
+    val runs by produceState(emptyList<RunRec>(), Runs.tick.intValue) { value = withContext(Dispatchers.IO) { Runs.all() } }
+    val crashes by produceState(emptyList<CrashRec>(), Crashes.tick.intValue) { value = withContext(Dispatchers.IO) { Crashes.all() } }
+
+    Nav.openRun?.let { id -> runs.firstOrNull { it.id == id }?.let { RunDetail(it) { Nav.openRun = null }; return } }
+
+    Column(Modifier.fillMaxSize()) {
+        TopBar("דוחות ותקלות") {
+            CircleIcon(Icons.Rounded.IosShare, "ייצוא דוח") {
+                runCatching { Export.share(ctx, Export.reportZip(ctx), "application/zip") }
+                    .onFailure { L.e("ui", "report export failed", it); Jobs.message = "הייצוא נכשל: ${it.message}" }
+            }
+        }
+        Box(Modifier.padding(horizontal = 16.dp)) {
+            Segmented(Pane.entries, pane, { p ->
+                when (p) {
+                    Pane.CRASHES -> if (crashes.isEmpty()) p.he else "${p.he} (${crashes.size})"
+                    Pane.RUNS -> runs.count { it.status != Status.OK }.let { if (it == 0) p.he else "${p.he} ($it✕)" }
+                    else -> p.he
+                }
+            }) { pane = it }
+        }
+        Spacer(Modifier.height(12.dp))
+        when (pane) {
+            Pane.RUNS -> RunsPane(runs)
+            Pane.CRASHES -> CrashesPane(crashes)
+            Pane.LOG -> LogPane()
+            Pane.SETTINGS -> SettingsPane()
+        }
+    }
+}
+
+@Composable
+private fun RunsPane(runs: List<RunRec>) {
+    val list = runs.sortedByDescending { it.start }
+    Column(Modifier.fillMaxSize().verticalScrollable().padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+        val failed = list.count { it.status != Status.OK && it.status != Status.RUNNING }
+        Section {
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Chip("${list.size} ריצות")
+                Chip("$failed לא הצליחו", strong = failed > 0)
+            }
+            Spacer(Modifier.height(6.dp))
+            Text("כל יצירה ומדידה נשמרת כאן עם הזמן והזיכרון של כל שלב. נגיעה בריצה פותחת אותה.", color = C.Sub, fontSize = 12.sp)
+        }
+        if (list.isNotEmpty()) Section {
+            list.take(200).forEachIndexed { i, r ->
+                if (i > 0) RowDivider()
+                RunLine(r) { Nav.openRun = r.id }
+            }
+        }
+        Spacer(Modifier.height(16.dp))
+    }
+}
+
+/** One run: parameters, every stage with its time and memory, and the run's own log lines. */
+@Composable
+private fun RunDetail(r: RunRec, onBack: () -> Unit) {
+    val lines by produceState(emptyList<Event>(), r.id) {
+        value = withContext(Dispatchers.IO) { L.readAll().filter { it.run == r.id } }
+    }
+    Screen("ריצה ${r.id}", onBack = onBack) {
+        Section {
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Chip(r.status.he, strong = r.status != Status.OK); Chip(r.model); Chip(Fmt.ms(r.totalMs))
+            }
+            Spacer(Modifier.height(8.dp))
+            InfoRow("התחלה", Fmt.date(r.start))
+            InfoRow("שיא זיכרון של האפליקציה", Fmt.mb(r.peakRss))
+            InfoRow("חום בהתחלה / בסוף", Sensors.thermalName(r.thermalStart) + " / " + Sensors.thermalName(r.thermalEnd))
+            InfoRow("סוללה בהתחלה / בסוף", "${r.batteryStart}% / ${r.batteryEnd}%" + if (r.charging) " (בטעינה)" else "")
+            r.failedStage?.let { InfoRow("נכשל בשלב", it) }
+            r.error?.let { Spacer(Modifier.height(6.dp)); MonoBlock(it) }
+        }
+        Section(title = "פרמטרים") {
+            r.params.forEach { (k, v) -> InfoRow(k, v?.toString() ?: "—") }
+        }
+        Section(title = "שלבים") {
+            val total = r.totalMs.coerceAtLeast(1)
+            r.stages.forEachIndexed { i, s ->
+                if (i > 0) RowDivider()
+                Column(Modifier.padding(vertical = 6.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(s.name, color = C.Text, fontSize = 13.sp, modifier = Modifier.weight(1f), maxLines = 1)
+                        if (!s.ok) { Chip("נכשל", strong = true); Spacer(Modifier.width(6.dp)) }
+                        Text(Fmt.ms(s.ms), color = C.Text, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                    }
+                    GlowBar(s.ms.toFloat() / total, Modifier.fillMaxWidth().padding(vertical = 3.dp))
+                    Text("זיכרון ${Fmt.ltr("${s.rssStart}→${s.rssEnd} MB")} · פנוי ${Fmt.ltr("${s.availStart}→${s.availEnd} MB")} · חום ${s.thermal}" +
+                        (s.note?.let { " · $it" } ?: ""), color = C.Faint, fontSize = 11.sp)
+                }
+            }
+            if (r.stages.isEmpty()) Text("אין שלבים רשומים.", color = C.Sub, fontSize = 12.sp)
+        }
+        Section(title = "שורות לוג של הריצה (${lines.size})") {
+            if (lines.isEmpty()) Text("אין.", color = C.Sub, fontSize = 12.sp)
+            else MonoBlock(lines.takeLast(400).joinToString("\n") { lineText(it) })
+        }
+    }
+}
+
+@Composable
+private fun CrashesPane(crashes: List<CrashRec>) {
+    val list = crashes.sortedByDescending { it.time }
+    Column(Modifier.fillMaxSize().verticalScrollable().padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+        Section {
+            Text(if (list.isEmpty()) "לא נרשמו קריסות." else "קריסות של האפליקציה, ויציאות שאנדרואיד דיווח עליהן (למשל סגירה בגלל זיכרון).",
+                color = C.Sub, fontSize = 12.sp)
+        }
+        for (c in list.take(50)) Section {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Chip(c.reason, strong = true)
+                Text(Fmt.date(c.time), color = C.Sub, fontSize = 12.sp)
+            }
+            if (c.rssMb > 0 || c.pssMb > 0) Text("זיכרון בזמן היציאה: RSS ${c.rssMb} MB · PSS ${c.pssMb} MB", color = C.Faint, fontSize = 11.sp)
+            if (c.detail.isNotBlank()) { Spacer(Modifier.height(6.dp)); MonoBlock(c.detail.take(6000)) }
+        }
+        Spacer(Modifier.height(16.dp))
+    }
+}
+
+private val levelFilters = listOf<Level?>(null, Level.ERROR, Level.WARN, Level.INFO, Level.DEBUG)
+
+@Composable
+private fun LogPane() {
+    var level by rememberSaveable { mutableStateOf<Level?>(null) }
+    var query by rememberSaveable { mutableStateOf("") }
+    var allSessions by rememberSaveable { mutableStateOf(false) }
+    val tick = L.tick.intValue
+    val events by produceState(emptyList<Event>(), tick, allSessions) {
+        delay(300) // many lines arrive together during a run; read once they settle
+        value = if (allSessions) withContext(Dispatchers.IO) { L.readAll() } else L.recent()
+    }
+    val shown = remember(events, level, query) {
+        events.asReversed().asSequence()
+            .filter { level == null || it.level.ordinal <= level!!.ordinal }
+            .filter { query.isBlank() || it.msg.contains(query, true) || it.area.contains(query, true) || it.run?.contains(query) == true }
+            .take(1500).toList()
+    }
+    Column(Modifier.fillMaxSize().padding(horizontal = 16.dp)) {
+        ChoiceChips(levelFilters, level, { it?.he ?: "הכל" }) { level = it }
+        Spacer(Modifier.height(8.dp))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            OutlinedTextField(query, { query = it }, Modifier.weight(1f), singleLine = true,
+                placeholder = { Text("חיפוש", color = C.Faint) }, colors = fieldColors(), shape = RoundedCornerShape(16.dp))
+            Spacer(Modifier.width(8.dp))
+            ChoiceChips(listOf(false, true), allSessions, { if (it) "כל הקבצים" else "הפעלה זו" }) { allSessions = it }
+        }
+        Spacer(Modifier.height(8.dp))
+        Text("${shown.size} שורות" + if (!Prefs.debugMode) " · מצב בדיקה כבוי, שורות דיבאג לא נרשמות" else "", color = C.Faint, fontSize = 11.sp)
+        Spacer(Modifier.height(6.dp))
+        LazyColumn(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            items(shown) { ev -> LogLine(ev) }
+            item { Spacer(Modifier.height(16.dp)) }
+        }
+    }
+}
+
+private fun lineText(ev: Event) = buildString {
+    append(Fmt.time(ev.time)).append(' ').append(ev.level.code).append(' ').append(ev.area)
+    ev.stage?.let { append(" [").append(it).append(']') }
+    ev.ms?.let { append(" ").append(it).append("ms") }
+    append("  ").append(ev.msg)
+    if (ev.extra.isNotEmpty()) append("  ").append(ev.extra.entries.joinToString(" ") { "${it.key}=${it.value}" })
+}
+
+@Composable
+private fun LogLine(ev: Event) {
+    val strong = ev.level == Level.ERROR
+    androidx.compose.runtime.CompositionLocalProvider(
+        androidx.compose.ui.platform.LocalLayoutDirection provides androidx.compose.ui.unit.LayoutDirection.Ltr) {
+        Row(Modifier.fillMaxWidth().glass(RoundedCornerShape(10.dp), strong = strong).padding(horizontal = 8.dp, vertical = 5.dp)) {
+            Text(ev.level.code, color = if (strong) C.Text else C.Faint, fontSize = 11.sp, fontFamily = FontFamily.Monospace,
+                fontWeight = if (ev.level.ordinal <= Level.WARN.ordinal) FontWeight.Bold else FontWeight.Normal)
+            Spacer(Modifier.width(6.dp))
+            Text(lineText(ev).substringAfter(' ').substringAfter(' '), color = if (strong) C.Text else C.Sub, fontSize = 11.sp,
+                fontFamily = FontFamily.Monospace, lineHeight = 14.sp, modifier = Modifier.weight(1f))
+            Spacer(Modifier.width(6.dp))
+            Text(Fmt.time(ev.time), color = C.Faint, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
+        }
+    }
+}
+
+@Composable
+private fun SettingsPane() {
+    val ctx = LocalContext.current
+    var confirm by remember { mutableStateOf(false) }
+    val files = remember(L.tick.intValue / 50) { L.files() }
+    Column(Modifier.fillMaxSize().verticalScrollable().padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+        Section(title = "רישום") {
+            ToggleRow("מצב בדיקה", "רושם גם שורות דיבאג (כל קריאה למודל, צורות הטנזורים). הקבצים גדלים מהר יותר.",
+                Prefs.debugMode) { Prefs.saveDebug(it) }
+            RowDivider()
+            ToggleRow("לכלול פרומפטים בדוחות", "כבוי: נשמרים רק האורך וטביעת אצבע קצרה.", Prefs.includePrompts) { Prefs.saveIncludePrompts(it) }
+        }
+        Section(title = "מראה") {
+            ToggleRow("לבן על שחור", "כבוי: שחור על לבן", Prefs.dark) { Prefs.saveDark(it) }
+        }
+        Section(title = "קבצים") {
+            InfoRow("קובצי לוג", "${files.size} · ${Fmt.bytes(files.sumOf { it.length() })} (עד 50 MB)")
+            InfoRow("ריצות שמורות", Fmt.bytes(Runs.file().length()))
+            Spacer(Modifier.height(10.dp))
+            SoftButton("ייצוא דוח מלא (zip)", Modifier.fillMaxWidth(), icon = Icons.Rounded.IosShare) {
+                runCatching { Export.share(ctx, Export.reportZip(ctx), "application/zip") }
+                    .onFailure { L.e("ui", "report export failed", it); Jobs.message = "הייצוא נכשל: ${it.message}" }
+            }
+            Spacer(Modifier.height(8.dp))
+            SoftButton("מחיקת כל הדוחות", Modifier.fillMaxWidth(), icon = Icons.Rounded.DeleteSweep) { confirm = true }
+        }
+        Section(title = "התקן") { MonoBlock(Device.text(ctx)) }
+        Spacer(Modifier.height(16.dp))
+    }
+    if (confirm) AlertDialog(
+        onDismissRequest = { confirm = false },
+        title = { Text("למחוק את כל הדוחות?") },
+        text = { Text("הלוגים, הריצות, המדידות והקריסות יימחקו מהטלפון.") },
+        confirmButton = { TextButton({ confirm = false; L.clear(); Runs.clear(); Crashes.clear(); L.i("ui", "reports cleared by user") }) { Text("מחיקה", color = C.Text) } },
+        dismissButton = { TextButton({ confirm = false }) { Text("ביטול", color = C.Sub) } },
+        containerColor = C.CardHigh, titleContentColor = C.Text, textContentColor = C.Sub,
+    )
+}

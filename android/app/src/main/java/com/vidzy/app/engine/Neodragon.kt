@@ -1,0 +1,371 @@
+// The generation flow is ported from neodragon-demo's Video.kt and FirstFrame.kt
+// (https://github.com/AbrahamPaulJ/neodragon-demo), Copyright (c) 2026, the neodragon-demo
+// contributors, The Clear BSD License (BSD-3-Clause-Clear); full text in docs/THIRD_PARTY.md.
+// Changes: runs through ONNX Runtime + QNN (GraphCache) instead of a JNI QNN runner; every step is
+// a timed stage in the run report; heat checks between units; frames stream into the MP4 encoder.
+package com.vidzy.app.engine
+
+import android.content.Context
+import android.graphics.Bitmap
+import com.vidzy.app.log.L
+import com.vidzy.app.log.Run
+import com.vidzy.app.log.Sensors
+import com.vidzy.app.log.ThermalStop
+import java.io.File
+import java.util.Random
+
+/** Output levels for Neodragon (the research report's "draft" and "normal" tiers). */
+enum class Quality(val he: String, val detail: String, val upscale: Boolean) {
+    DRAFT("טיוטה", "2 שניות, 320×512, בלי הגדלה", false),
+    NORMAL("רגיל", "2 שניות, 640×1024, עם הגדלה פי 2", true),
+}
+
+data class GenRequest(val prompt: String, val seed: Long, val quality: Quality, val image: Bitmap? = null)
+
+data class GenResult(val video: File, val poster: Bitmap, val frames: Int, val width: Int, val height: Int, val fps: Int)
+
+/**
+ * Neodragon text-to-video (Qualcomm AI Research, BSD-3-Clause-Clear weights): 49 frames at 24 fps.
+ *
+ *     cliplp / clipg       pooled text embeddings -> the MMDiT's 2048-d pooled_projections
+ *     distilt5f            prompt -> [1,128,2048]
+ *     ctxadaptfp16         -> [1,128,1536] cross-attention context
+ *     clipl, clipg, ssd1bunet, ssd1bvaedec   the first frame (SSD-1B, 4 LCM steps)
+ *     vaeenc               first frame -> the unit-0 latent
+ *     mmdit_s0fs/s1fs/s2fs autoregressive pyramid: 6 units x 3 stages = 18 calls
+ *     vaedecsn             streaming decode, 8 frames per latent
+ *     quicksrm2x           2x upscale -> 640x1024 (NORMAL only)
+ */
+class Neodragon(private val ctx: Context, private val packDir: File, manifest: Manifest) : AutoCloseable {
+    companion object {
+        const val PROMPT_MODIFIER = ", cinematic, realistic textures, high detail, natural colours"
+        val STAGE_BIN = arrayOf("mmdit_s0fs", "mmdit_s1fs", "mmdit_s2fs")
+        const val FPS = 24
+
+        /** Steps shown on the progress screen, in order. */
+        val STEPS = listOf("text" to "מקודדי טקסט", "frame" to "פריים ראשון", "vae" to "קידוד הפריים",
+            "mmdit" to "יצירת התנועה (MMDiT)", "decode" to "פענוח והגדלה", "save" to "שמירת MP4")
+    }
+
+    val cache = GraphCache(packDir, manifest)
+    private val vs get() = VideoStructure.cfg
+
+    data class Progress(val step: String, val fraction: Float, val detail: String)
+
+    /** Heat: pause while the phone is very hot, stop (with a suggestion) if it stays hot or turns critical. */
+    private fun thermalGate(run: Run, checkCancel: () -> Unit) {
+        var s = Sensors.thermal()
+        if (s >= 4) throw ThermalStop("הטלפון חם מדי (${Sensors.thermalName(s)}). כדאי לחכות שיתקרר או לבחור טיוטה")
+        if (s < 3) return
+        L.w("thermal", "pausing: thermal ${Sensors.thermalName(s)}", run.id)
+        run.stage("המתנה לקירור") {
+            val until = System.currentTimeMillis() + 60_000
+            while (s >= 3 && System.currentTimeMillis() < until) { checkCancel(); Thread.sleep(2000); s = Sensors.thermal() }
+        }
+        if (s >= 3) throw ThermalStop("הטלפון נשאר חם מאוד דקה שלמה. כדאי לחכות או לבחור טיוטה")
+        L.i("thermal", "cooled down to ${Sensors.thermalName(s)}, continuing", run.id)
+    }
+
+    fun generate(req: GenRequest, run: Run, out: File, checkCancel: () -> Unit, onProgress: (Progress) -> Unit): GenResult {
+        AppAssets.load(packDir)
+        VideoStructure.load(packDir)
+        val numStages = VideoStructure.numStages
+        val startUnit = VideoStructure.startUnit
+        val numUnits = VideoStructure.numUnits
+        val latC = VideoStructure.latC
+        val H = vs.getInt("video_height") / 8
+        val W = vs.getInt("video_width") / 8
+        val full = req.prompt + vs.optString("prompt_modifier", PROMPT_MODIFIER)
+        val rng = Random(req.seed)
+        val chol = vs.getJSONArray("block_noise_chol").let { a ->
+            Array(4) { i -> a.getJSONArray(i).let { r -> FloatArray(4) { r.getDouble(it).toFloat() } } }
+        }
+        val gamma = vs.getDouble("gamma")
+        val origStart = vs.getJSONArray("orig_start_sigmas").let { a -> DoubleArray(a.length()) { a.getDouble(it) } }
+        val stageT = vs.getJSONArray("stage_timestep").let { a -> FloatArray(a.length()) { a.getDouble(it).toFloat() } }
+        fun ints(a: IntArray) = FloatArray(a.size) { a[it].toFloat() }
+
+        // ---- 1. text ---------------------------------------------------------------------
+        onProgress(Progress("text", 0f, "CLIP + DistilT5"))
+        val clipTok = run.stage("טוקנייזרים") { ClipTokenizer(packDir) }
+        val (pooled, context, t5mask) = run.stage("מקודדי טקסט") {
+            val idsL = clipTok.encode(full, AppAssets.config.getInt("pad_id_clip_l"), 77)
+            val idsG = clipTok.encode(full, AppAssets.config.getInt("pad_id_clip_g"), 77)
+            val pooledL = cache.run("cliplp", mapOf("input_ids" to ints(idsL)), run).values.first { it.size == 768 }
+            val pooledG = cache.run("clipg", mapOf("input_ids" to ints(idsG)), run).values.first { it.size == 1280 }
+            cache.release("cliplp", keepIfRoom = true)
+            val pooled = FloatArray(2048)
+            System.arraycopy(pooledL, 0, pooled, 0, 768)
+            System.arraycopy(pooledG, 0, pooled, 768, 1280)
+            val (t5ids, t5mask) = T5Tokenizer(packDir).encode(full)
+            L.d("neodragon", "t5 tokens ${t5mask.count { it > 0f }}", run.id)
+            val promptEmbeds = cache.run("distilt5f", mapOf("attention_mask" to t5mask, "input_ids" to ints(t5ids)), run).values.first()
+            cache.release("distilt5f", keepIfRoom = true)
+            val context = cache.run("ctxadaptfp16", mapOf("prompt_embeds" to promptEmbeds), run).values.first()
+            cache.release("ctxadaptfp16", keepIfRoom = true)
+            Triple(pooled, context, t5mask)
+        }
+        checkCancel()
+
+        // ---- 2. conditioning temb per stage (host, fp32: sinusoids stay out of the graphs) --
+        val temb = FloatArray(numStages * 1536).also { buf ->
+            for (s in 0 until numStages) hostTemb(stageT[s], pooled).copyInto(buf, s * 1536)
+        }
+
+        // ---- 3. first frame -> unit-0 latent ---------------------------------------------
+        val firstBmp: Bitmap = if (req.image != null) {
+            onProgress(Progress("frame", 1f, "התמונה שלך"))
+            L.i("neodragon", "first frame: user image (SSD-1B skipped)", run.id)
+            req.image
+        } else {
+            onProgress(Progress("frame", 0f, "SSD-1B"))
+            run.stage("פריים ראשון (SSD-1B)") { firstFrame(full, req.seed, run, clipTok) { i, n -> onProgress(Progress("frame", i / n.toFloat(), "צעד $i מתוך $n")) } }
+        }
+        // Free the first-frame graphs before the MMDiT maps three ~1.5 GB stages.
+        for (n in listOf("ssd1bunet", "ssd1bvaedec", "clipl", "clipg")) cache.release(n)
+        checkCancel()
+
+        onProgress(Progress("vae", 0f, ""))
+        val firstLatent = run.stage("קידוד הפריים (VAE)") {
+            val img = bitmapToChw(firstBmp, vs.getInt("video_width"), vs.getInt("video_height"))
+            val moments = cache.run("vaeenc", mapOf("image" to img), run).values.first()
+            cache.release("vaeenc", keepIfRoom = true)
+            // moments = [mean | logvar]; the reference samples from the distribution.
+            val nLat = latC * H * W
+            val lat = Latent(latC, 1, H, W)
+            for (i in 0 until nLat) {
+                val std = kotlin.math.exp(0.5 * moments[nLat + i]).toFloat()
+                lat.d[i] = moments[i] + std * rng.nextGaussian().toFloat()
+            }
+            val sf = vs.getDouble("vae_scale_factor").toFloat()
+            val sh = vs.getDouble("vae_shift_factor").toFloat()
+            for (i in lat.d.indices) lat.d[i] = (lat.d[i] - sh) * sf
+            lat
+        }
+
+        // ---- 4. autoregressive loop -------------------------------------------------------
+        val noiseFull = Latent(latC, numUnits, H, W).also { l -> for (i in l.d.indices) l.d[i] = rng.nextGaussian().toFloat() }
+        val noise = downsampleNoise2x(noiseFull, numStages - 1)
+        val history = ArrayList<Latent>().apply { add(firstLatent) }
+        val totalCalls = (numUnits - startUnit) * numStages
+        var call = 0
+        for (unit in startUnit until numUnits) {
+            checkCancel()
+            thermalGate(run, checkCancel)
+            val lat = run.stage("MMDiT יחידה $unit") {
+                val pyr = pyramid(Latent.catTime(history), numStages)
+                var lat = noise.slice(unit, unit + 1)
+                for (stage in 0 until numStages) {
+                    if (stage > 0) lat = upsamplePyramidal(lat, 1.0 - origStart[stage], gamma, chol, rng)
+                    val c = VideoStructure.call(unit, stage)
+                    val real = ArrayList<Latent>()
+                    for (hsl in c.history) real.add(pyr[hsl[0]].slice(hsl[1], hsl[2]))
+                    real.add(lat)
+                    val t0 = System.nanoTime()
+                    val pred = runMmdit(c, stage, real, context, temb, t5mask, run)
+                    run.note("mmdit u${unit}s$stage", (System.nanoTime() - t0) / 1_000_000)
+                    // One Euler step, sigma 1 -> 0.
+                    for (i in lat.d.indices) lat.d[i] -= pred[i]
+                    call++
+                    onProgress(Progress("mmdit", call / totalCalls.toFloat(), "יחידה ${unit + 1}/$numUnits, שלב ${stage + 1}/$numStages"))
+                }
+                lat
+            }
+            history.add(lat)
+        }
+        for (n in STAGE_BIN) cache.release(n, keepIfRoom = true)
+        checkCancel()
+
+        // ---- 5. decode (+ upscale) straight into the MP4 encoder --------------------------
+        onProgress(Progress("decode", 0f, ""))
+        val upscale = req.quality.upscale && cache.has("quicksrm2x")
+        if (req.quality.upscale && !upscale) L.w("neodragon", "QuickSRNet not in pack: video stays 320x512", run.id)
+        val h = vs.getInt("video_height"); val w = vs.getInt("video_width")
+        val outW = if (upscale) w * 2 else w; val outH = if (upscale) h * 2 else h
+        var poster: Bitmap? = null
+        var count = 0
+        val encoder = VideoEncoder(out, outW, outH, FPS)
+        try {
+            run.stage(if (upscale) "פענוח והגדלה" else "פענוח") {
+                decodeVideo(Latent.catTime(history), upscale, run) { bmp ->
+                    if (poster == null) poster = bmp.copy(Bitmap.Config.ARGB_8888, false)
+                    encoder.add(bmp); bmp.recycle()
+                    count++
+                    onProgress(Progress("decode", count / vs.getInt("num_frames").toFloat(), "פריים $count"))
+                }
+            }
+            cache.release("vaedecsn", keepIfRoom = true); cache.release("quicksrm2x", keepIfRoom = true)
+            onProgress(Progress("save", 0f, ""))
+            run.stage("שמירת MP4") { encoder.finish() }
+        } catch (e: Throwable) {
+            encoder.abort(); throw e
+        }
+        L.i("neodragon", "video ${outW}x$outH, $count frames, ${out.length() shr 10} KB", run.id)
+        return GenResult(out, poster!!, count, outW, outH, FPS)
+    }
+
+    /** Prompt -> first frame with SSD-1B and 4 LCM steps (FirstFrame.kt). */
+    private fun firstFrame(full: String, seed: Long, run: Run, tok: ClipTokenizer, onStep: (Int, Int) -> Unit): Bitmap {
+        val cfg = AppAssets.config
+        val height = cfg.getInt("height"); val width = cfg.getInt("width")
+        val latH = height / 8; val latW = width / 8
+        val tokens = cfg.getInt("tokens")
+        val timesteps = cfg.getJSONArray("timesteps").let { a -> IntArray(a.length()) { a.getInt(it) } }
+        fun ints(a: IntArray) = FloatArray(a.size) { a[it].toFloat() }
+        val idsL = tok.encode(full, cfg.getInt("pad_id_clip_l"), tokens)
+        val idsG = tok.encode(full, cfg.getInt("pad_id_clip_g"), tokens)
+        val outL = cache.run("clipl", mapOf("input_ids" to ints(idsL)), run)
+        val outG = cache.run("clipg", mapOf("input_ids" to ints(idsG)), run)
+        val hl = outL.values.first()
+        // Select by size, not name: 98560 vs 1280 is unambiguous.
+        val hg = outG.values.first { it.size == tokens * 1280 }
+        val pooled = outG.values.first { it.size == 1280 }
+        val ehs = FloatArray(tokens * 2048)
+        for (t in 0 until tokens) {
+            System.arraycopy(hl, t * 768, ehs, t * 2048, 768)
+            System.arraycopy(hg, t * 1280, ehs, t * 2048 + 768, 1280)
+        }
+        cache.release("clipl", keepIfRoom = true)
+
+        val addDim = cfg.getInt("add_time_proj_dim")
+        val timeDim = cfg.getInt("time_proj_dim")
+        val flip = cfg.getBoolean("flip_sin_to_cos")
+        val shift = cfg.getDouble("freq_shift").toFloat()
+        val timeIds = floatArrayOf(height.toFloat(), width.toFloat(), 0f, 0f, height.toFloat(), width.toFloat())
+        val timeIdsEmb = FloatArray(timeIds.size * addDim)
+        timeIds.forEachIndexed { i, v -> timestepEmbedding(v, addDim, flip, shift).copyInto(timeIdsEmb, i * addDim) }
+        val addIn = FloatArray(1280 + timeIdsEmb.size)
+        System.arraycopy(pooled, 0, addIn, 0, 1280)
+        System.arraycopy(timeIdsEmb, 0, addIn, 1280, timeIdsEmb.size)
+        val aug = linear(silu(linear(addIn, AppAssets["add_embedding.linear_1.weight"], AppAssets["add_embedding.linear_1.bias"])),
+            AppAssets["add_embedding.linear_2.weight"], AppAssets["add_embedding.linear_2.bias"])
+        val tEmb = timesteps.associateWith { timestepEmbedding(it.toFloat(), timeDim, flip, shift) }
+
+        val sched = LcmScheduler(timesteps)
+        val rng = Random(seed)
+        val n = 4 * latH * latW
+        var lat = FloatArray(n) { (rng.nextGaussian() * sched.initNoiseSigma).toFloat() }
+        var denoised = lat
+        timesteps.forEachIndexed { i, t ->
+            val noise = cache.run("ssd1bunet", mapOf("sample" to lat, "t_emb" to tEmb.getValue(t), "aug_emb" to aug,
+                "encoder_hidden_states" to ehs), run).values.first()
+            val (prev, den) = sched.step(noise, t, lat, i, rng)
+            lat = prev; denoised = den
+            onStep(i + 1, timesteps.size)
+        }
+        val sf = cfg.getDouble("vae_scaling_factor").toFloat()
+        val img = cache.run("ssd1bvaedec", mapOf("latent" to FloatArray(n) { denoised[it] / sf }), run).values.first()
+        val hw = height * width
+        val px = IntArray(hw) { i -> (0xFF shl 24) or (ch(img[i]) shl 16) or (ch(img[hw + i]) shl 8) or ch(img[2 * hw + i]) }
+        return Bitmap.createBitmap(px, width, height, Bitmap.Config.ARGB_8888)
+    }
+
+    /** `silu(time_text_embed(t, pooled))`, kept out of the graph. */
+    private fun hostTemb(timestepRatio: Float, pooled: FloatArray): FloatArray {
+        val proj = timestepEmbedding(timestepRatio, 256, true, 0f)
+        val tEmb = linear(silu(linear(proj, AppAssets["timestep_embedder.linear_1.weight"], AppAssets["timestep_embedder.linear_1.bias"])),
+            AppAssets["timestep_embedder.linear_2.weight"], AppAssets["timestep_embedder.linear_2.bias"])
+        val pEmb = linear(silu(linear(pooled, AppAssets["text_embedder.linear_1.weight"], AppAssets["text_embedder.linear_1.bias"])),
+            AppAssets["text_embedder.linear_2.weight"], AppAssets["text_embedder.linear_2.bias"])
+        return silu(FloatArray(tEmb.size) { tEmb[it] + pEmb[it] })
+    }
+
+    /** Pad the real latents onto the envelope slots and run the stage graph. */
+    private fun runMmdit(c: VideoStructure.Call, stage: Int, real: List<Latent>, context: FloatArray, temb: FloatArray,
+                         textMask: FloatArray, run: Run): FloatArray {
+        val feed = HashMap<String, FloatArray>()
+        for ((slot, shape) in c.envShapes.withIndex()) {
+            val (ri, nPad) = c.padPlan[slot].let { it[0] to it[1] }
+            val padded = Latent(VideoStructure.latC, shape[0], shape[1], shape[2])
+            if (ri >= 0) {
+                val x = real[ri]
+                // Front padding: real frames sit at the END (split_output takes the trailing tokens).
+                for (ci in 0 until x.c) System.arraycopy(x.d, ci * x.frame, padded.d, ci * padded.frame + nPad * padded.plane, x.t * x.plane)
+            }
+            feed["latent_$slot"] = padded.d
+        }
+        feed["encoder_hidden_states"] = context
+        feed["temb_act"] = FloatArray(1536) { temb[stage * 1536 + it] }
+        feed["attn_mask"] = VideoStructure.attnMask(c, textMask)
+        feed["rope_cos"] = c.ropeCos.data
+        feed["rope_sin"] = c.ropeSin.data
+        return cache.run(STAGE_BIN[stage], feed, run).values.first()
+    }
+
+    /** Streaming decode: one latent frame in, 8 video frames out, MemBlock states carried along. */
+    private fun decodeVideo(latents: Latent, upscale: Boolean, run: Run, emit: (Bitmap) -> Unit) {
+        val h = vs.getInt("video_height"); val w = vs.getInt("video_width")
+        val sf = vs.getDouble("vae_scale_factor").toFloat(); val sh = vs.getDouble("vae_shift_factor").toFloat()
+        val vsf = vs.getDouble("vae_video_scale_factor").toFloat(); val vsh = vs.getDouble("vae_video_shift_factor").toFloat()
+        // The first latent frame and the rest use different scale/shift factors.
+        val un = Latent(latents.c, latents.t, latents.h, latents.w, latents.d.copyOf())
+        for (ci in 0 until un.c) for (ti in 0 until un.t) {
+            val base = (ci * un.t + ti) * un.plane
+            val (s, o) = if (ti == 0) sf to sh else vsf to vsh
+            for (i in 0 until un.plane) un.d[base + i] = un.d[base + i] / s + o
+        }
+        val spec = cache.get("vaedecsn", run).spec
+        var states = spec.inputs.filter { it.name.startsWith("state_") }.associate { it.name to FloatArray(it.count) }
+        // 7 latent frames x 8 = 56 emitted; the first 7 are causal warm-up padding -> 49 frames.
+        val trim = 7
+        val want = vs.getInt("num_frames")
+        var emitted = 0; var sent = 0
+        for (ti in 0 until un.t) {
+            val r = cache.run("vaedecsn", states + ("latent" to un.slice(ti, ti + 1).d), run)
+            val video = r.getValue("video")
+            states = states.keys.associateWith { k -> r.getValue("n$k") }
+            // [1, 8*3, H, W]: frame-major, frame f owns channels [3f, 3f+3).
+            val nF = video.size / (3 * h * w)
+            for (f in 0 until nF) {
+                if (emitted++ < trim) continue
+                if (sent >= want) break
+                emit(if (upscale) upscaleFrame(video, f, h, w, run) else framesToBitmap(video, f, h, w))
+                sent++
+            }
+            if (sent >= want) break
+        }
+    }
+
+    /** QuickSRNet 2x: decoder emits [-1,1], QuickSRNet takes and returns [0,1]. */
+    private fun upscaleFrame(v: FloatArray, f: Int, h: Int, w: Int, run: Run): Bitmap {
+        val plane = h * w; val base = f * 3 * plane
+        val inp = FloatArray(3 * plane)
+        for (c in 0 until 3) for (i in 0 until plane) inp[c * plane + i] = ((v[base + c * plane + i] + 1f) * 0.5f).coerceIn(0f, 1f)
+        val up = cache.run("quicksrm2x", mapOf("frame" to inp), run).values.first()
+        val p2 = 4 * plane
+        val px = IntArray(p2) { i -> (0xFF shl 24) or (ch01(up[i]) shl 16) or (ch01(up[p2 + i]) shl 8) or ch01(up[2 * p2 + i]) }
+        return Bitmap.createBitmap(px, w * 2, h * 2, Bitmap.Config.ARGB_8888)
+    }
+
+    private fun framesToBitmap(v: FloatArray, f: Int, h: Int, w: Int): Bitmap {
+        val plane = h * w; val base = f * 3 * plane
+        val px = IntArray(plane) { i -> (0xFF shl 24) or (ch(v[base + i]) shl 16) or (ch(v[base + plane + i]) shl 8) or ch(v[base + 2 * plane + i]) }
+        return Bitmap.createBitmap(px, w, h, Bitmap.Config.ARGB_8888)
+    }
+
+    private fun ch01(v: Float) = (v * 255f).toInt().coerceIn(0, 255)
+    private fun ch(v: Float) = ((v + 1f) * 127.5f).toInt().coerceIn(0, 255)
+
+    /** Centre-crop to the target aspect, then scale: a photo is never stretched. */
+    private fun bitmapToChw(b0: Bitmap, w: Int, h: Int): FloatArray {
+        val want = w.toFloat() / h; val have = b0.width.toFloat() / b0.height
+        val b = when {
+            kotlin.math.abs(want - have) < 1e-3 -> b0
+            have > want -> { val cw = (b0.height * want).toInt().coerceAtMost(b0.width); Bitmap.createBitmap(b0, (b0.width - cw) / 2, 0, cw, b0.height) }
+            else -> { val chh = (b0.width / want).toInt().coerceAtMost(b0.height); Bitmap.createBitmap(b0, 0, (b0.height - chh) / 2, b0.width, chh) }
+        }
+        val s = Bitmap.createScaledBitmap(b, w, h, true)
+        val px = IntArray(w * h).also { s.getPixels(it, 0, w, 0, 0, w, h) }
+        val plane = w * h
+        val out = FloatArray(3 * plane)
+        for (i in 0 until plane) {
+            val p = px[i]
+            out[i] = ((p shr 16 and 0xFF) / 127.5f) - 1f
+            out[plane + i] = ((p shr 8 and 0xFF) / 127.5f) - 1f
+            out[2 * plane + i] = ((p and 0xFF) / 127.5f) - 1f
+        }
+        return out
+    }
+
+    override fun close() = cache.close()
+}

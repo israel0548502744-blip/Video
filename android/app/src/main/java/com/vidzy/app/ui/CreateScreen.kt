@@ -1,0 +1,175 @@
+package com.vidzy.app.ui
+
+import android.graphics.Bitmap
+import android.graphics.ImageDecoder
+import android.net.Uri
+import android.widget.VideoView
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.Casino
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.Image
+import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material3.Icon
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Text
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import com.vidzy.app.JobKind
+import com.vidzy.app.Jobs
+import com.vidzy.app.Nav
+import com.vidzy.app.Tab
+import com.vidzy.app.engine.Gallery
+import com.vidzy.app.engine.Neodragon
+import com.vidzy.app.engine.Packs
+import com.vidzy.app.engine.Quality
+import com.vidzy.app.log.Export
+import com.vidzy.app.log.L
+
+@Composable
+fun CreateScreen() {
+    val ctx = LocalContext.current
+    var prompt by rememberSaveable { mutableStateOf("") }
+    var seedText by rememberSaveable { mutableStateOf("42") }
+    var quality by rememberSaveable { mutableStateOf(Quality.DRAFT) }
+    var image by remember { mutableStateOf<Bitmap?>(null) }
+    val packTick = Packs.tick.intValue
+    val ready = remember(packTick, Jobs.active) { Packs.state(ctx, Packs.NEODRAGON) is Packs.State.Ready }
+
+    val pick = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri: Uri? ->
+        if (uri != null) image = runCatching {
+            ImageDecoder.decodeBitmap(ImageDecoder.createSource(ctx.contentResolver, uri)) { d, _, _ ->
+                d.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+            }
+        }.onFailure { L.e("ui", "could not read picked image", it) }.getOrNull()
+    }
+
+    Screen("יצירת סרטון") {
+        GradientText("וידאו מטקסט, בלי אינטרנט", 22.sp, Modifier.enter(0))
+        Text("Neodragon רץ על ה-NPU של הטלפון: 49 פריימים, 2 שניות.", color = C.Sub, fontSize = 13.sp)
+
+        if (!ready) Section(Modifier.enter(1)) {
+            NavRow(Icons.Rounded.Download, "המודל עוד לא מותקן", "הורדה או ייבוא במסך המודלים") { Nav.go(Tab.MODELS) }
+        }
+
+        val running = Jobs.active
+        if (running?.kind == JobKind.GENERATE) {
+            GenerateProgress()
+        } else {
+            Section(Modifier.enter(2), title = "מה יקרה בסרטון") {
+                OutlinedTextField(prompt, { prompt = it }, Modifier.fillMaxWidth().heightIn(min = 110.dp),
+                    placeholder = { Text("למשל: a red fox running through fresh snow", color = C.Faint) },
+                    colors = fieldColors(), shape = RoundedCornerShape(16.dp))
+                Spacer(Modifier.height(4.dp))
+                Text("המודל מבין אנגלית בלבד.", color = C.Faint, fontSize = 12.sp)
+            }
+            Section(Modifier.enter(3), title = "איכות") {
+                Segmented(Quality.entries, quality, { it.he }) { quality = it }
+                Spacer(Modifier.height(6.dp))
+                Text(quality.detail, color = C.Sub, fontSize = 12.sp)
+            }
+            Section(Modifier.enter(4), title = "תמונת פתיחה (לא חובה)") {
+                val img = image
+                if (img == null) SoftButton("בחירת תמונה", Modifier.fillMaxWidth(), icon = Icons.Rounded.Image) {
+                    pick.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                } else Row(verticalAlignment = Alignment.CenterVertically) {
+                    Image(img.asImageBitmap(), null, Modifier.size(72.dp).clip(RoundedCornerShape(14.dp)), contentScale = ContentScale.Crop)
+                    Spacer(Modifier.width(12.dp))
+                    Text("הסרטון יתחיל מהתמונה הזו", color = C.Sub, fontSize = 13.sp, modifier = Modifier.weight(1f))
+                    CircleIcon(Icons.Rounded.Close, "הסרה") { image = null }
+                }
+            }
+            Section(Modifier.enter(5), title = "Seed") {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedTextField(seedText, { s -> seedText = s.filter { it.isDigit() }.take(10) }, Modifier.weight(1f),
+                        singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        colors = fieldColors(), shape = RoundedCornerShape(16.dp))
+                    Spacer(Modifier.width(10.dp))
+                    CircleIcon(Icons.Rounded.Casino, "seed אקראי") { seedText = (0..999_999).random().toString() }
+                }
+            }
+            PrimaryButton("יצירה", Modifier.fillMaxWidth(), icon = Icons.Rounded.AutoAwesome,
+                enabled = ready && prompt.isNotBlank() && running == null) {
+                Jobs.generate(ctx, prompt.trim(), seedText.toLongOrNull() ?: 42L, quality, image)
+            }
+            if (running != null) Text("רצה עכשיו משימה אחרת: ${running.kind.he}", color = C.Sub, fontSize = 12.sp)
+        }
+
+        Jobs.lastVideo?.let { v ->
+            Section(title = "הסרטון האחרון") {
+                VideoPlayer(v.video, Modifier.fillMaxWidth().aspectRatio(v.width.toFloat() / v.height)
+                    .clip(RoundedCornerShape(18.dp)).border(1.dp, C.Stroke, RoundedCornerShape(18.dp)))
+                Spacer(Modifier.height(8.dp))
+                Text("${v.frames} פריימים · ${v.width}×${v.height} · ${v.fps} fps", color = C.Sub, fontSize = 12.sp)
+                Jobs.lastRun?.let { r -> Text("זמן כולל: ${Fmt.ms(r.totalMs)} · שיא זיכרון ${Fmt.mb(r.peakRss)}", color = C.Sub, fontSize = 12.sp) }
+                Spacer(Modifier.height(10.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    SoftButton("שמירה בגלריה", Modifier.weight(1f), icon = Icons.Rounded.Download) {
+                        Jobs.message = runCatching { Gallery.save(ctx, v.video); "נשמר בגלריה (Movies/Vidzy)" }
+                            .getOrElse { L.e("ui", "gallery save failed", it); "השמירה נכשלה: ${it.message}" }
+                    }
+                    SoftButton("שיתוף", Modifier.weight(1f), icon = Icons.Rounded.Share) { Export.share(ctx, v.video, "video/mp4") }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun GenerateProgress() {
+    val s = Jobs.active ?: return
+    Section(title = "יוצר סרטון") {
+        Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+            ProgressRing(s.fraction, Modifier.size(150.dp)) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text("${(s.fraction * 100).toInt()}%", color = C.Text, fontSize = 30.sp)
+                    ElapsedText(s.startedAt)
+                }
+            }
+        }
+        Spacer(Modifier.height(12.dp))
+        val idx = Neodragon.STEPS.indexOfFirst { it.first == s.step }
+        Neodragon.STEPS.forEachIndexed { i, (_, label) ->
+            StepRow(label, when { idx < 0 -> StepState.PENDING; i < idx -> StepState.DONE; i == idx -> StepState.ACTIVE; else -> StepState.PENDING },
+                if (i == idx) s.detail.ifBlank { null } else null)
+        }
+        Spacer(Modifier.height(10.dp))
+        SoftButton("ביטול", Modifier.fillMaxWidth(), icon = Icons.Rounded.Close) { Jobs.cancel() }
+    }
+}
+
+@Composable
+fun VideoPlayer(file: java.io.File, modifier: Modifier) {
+    AndroidView({ c ->
+        VideoView(c).apply { setOnPreparedListener { it.isLooping = true; it.setVolume(0f, 0f); start() } }
+    }, modifier, update = { v ->
+        if (v.tag != file.path) { v.tag = file.path; v.setVideoPath(file.path) }
+    })
+}
+
+@Composable
+fun fieldColors() = OutlinedTextFieldDefaults.colors(
+    focusedTextColor = C.Text, unfocusedTextColor = C.Text, cursorColor = C.Text,
+    focusedBorderColor = C.Text, unfocusedBorderColor = C.Stroke,
+    focusedContainerColor = C.Sink, unfocusedContainerColor = C.Sink,
+)

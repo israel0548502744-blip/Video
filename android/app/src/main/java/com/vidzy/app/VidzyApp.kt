@@ -1,0 +1,29 @@
+package com.vidzy.app
+
+import android.app.Application
+import android.content.ComponentCallbacks2
+import com.vidzy.app.log.Crashes
+import com.vidzy.app.log.Device
+import com.vidzy.app.log.L
+import com.vidzy.app.log.Mem
+import com.vidzy.app.log.Runs
+import com.vidzy.app.log.Sensors
+
+class VidzyApp : Application() {
+    override fun onCreate() {
+        super.onCreate()
+        L.init(this)
+        Mem.init(this)
+        Sensors.init(this)
+        Prefs.load(this)
+        Crashes.init(this)
+        Runs.init(this)
+        L.i("app", "start", extra = Device.info(this))
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        L.w("memory", "onTrimMemory level $level", extra = mapOf("avail_mb" to Mem.availMb(), "rss_mb" to Mem.rssMb()))
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND) Jobs.trim(level)
+    }
+}

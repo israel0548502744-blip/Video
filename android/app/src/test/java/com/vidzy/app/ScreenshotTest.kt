@@ -1,0 +1,93 @@
+package com.vidzy.app
+
+import android.content.Context
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalInspectionMode
+import androidx.test.core.app.ApplicationProvider
+import com.github.takahirom.roborazzi.captureRoboImage
+import com.vidzy.app.log.Crashes
+import com.vidzy.app.log.L
+import com.vidzy.app.log.RunRec
+import com.vidzy.app.log.Runs
+import com.vidzy.app.log.StageRec
+import com.vidzy.app.log.Status
+import com.vidzy.app.ui.AppRoot
+import com.vidzy.app.ui.C
+import com.vidzy.app.ui.VidzyTheme
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+
+/** Every screen with sample data, at Galaxy S25 size, for reviewing the black-and-white design. */
+@RunWith(RobolectricTestRunner::class)
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+@Config(sdk = [34], qualifiers = "w360dp-h780dp-xxhdpi")
+class ScreenshotTest {
+    private val ctx: Context get() = ApplicationProvider.getApplicationContext()
+
+    private fun shot(name: String, dark: Boolean = true, content: @Composable () -> Unit = { AppRoot() }) {
+        C.dark = dark
+        captureRoboImage("build/screenshots/$name.png") {
+            CompositionLocalProvider(LocalInspectionMode provides true) {
+                VidzyTheme(dark = dark, animations = false) { Box(Modifier.fillMaxSize()) { content() } }
+            }
+        }
+    }
+
+    private fun stages(scale: Double) = buildList {
+        var rss = 310L
+        fun s(n: String, ms: Long, grow: Long) { add(StageRec(n, (ms * scale).toLong(), true, rss, rss + grow, 6200 - rss, 6200 - rss - grow, 1)); rss += grow }
+        s("טוקנייזרים", 40, 5); s("טעינת distilt5f", 1900, 310); s("מקודדי טקסט", 620, 20)
+        s("פריים ראשון (SSD-1B)", 2400, 600); s("קידוד VAE", 300, 40)
+        for (u in 0 until 6) s("MMDiT יחידה $u", 2600, if (u == 0) 900 else 0)
+        s("פענוח והגדלה", 3100, 150); s("שמירת MP4", 420, 0)
+    }
+
+    private fun seed() {
+        Runs.clear(); Crashes.clear(); L.clear()
+        val t = 1765800000000L
+        val f = Runs.file()
+        for (i in 0 until 3) f.appendText(RunRec("r1215-21%02d".format(i), t + i * 120_000L, "benchmark", "neodragon",
+            mapOf("mode" to "neodragon", "series_index" to i + 1, "series_count" to 3, "cold" to (i == 0), "quality" to "DRAFT", "seed" to 42),
+            Status.OK, 0, null, null, stages(if (i == 0) 1.25 else 1.0 + i * 0.03), 2650, 0, i + 1, 81 - i, 80 - i, false)
+            .let { it.copy(totalMs = it.stages.sumOf { s -> s.ms }) }.json() + "\n")
+        for (i in 0 until 3) f.appendText(RunRec("r1215-20%02d".format(i), t - 900_000L + i * 40_000L, "benchmark", "canary",
+            mapOf("mode" to "canary", "series_index" to i + 1, "cold" to (i == 0)), Status.OK, 410L - i * 60, null, null,
+            listOf(StageRec("טעינת canary", 380L - i * 60, true, 200, 215, 6000, 5990, 0), StageRec("20 הרצות", 26, true, 215, 215, 5990, 5990, 0, "חציון 1.3 מ\"ש · SNR 58.4 dB")),
+            215, 0, 0, 82, 82, false).json() + "\n")
+        f.appendText(RunRec("r1215-2210", t + 600_000L, "generate", "neodragon", mapOf("prompt" to "len=41 hash=9f3a01c2", "seed" to 7, "quality" to "NORMAL"),
+            Status.FAILED, 31_400, "MMDiT יחידה 2", "OrtException: QNN graph execute failed (error 6031)", stages(1.0).take(8), 3120, 2, 3, 78, 77, false).json() + "\n")
+        Crashes.file().appendText("""{"t":${t + 700_000L},"kind":"low_memory","reason":"נסגרה בגלל מחסור בזיכרון","detail":"ApplicationExitInfo: REASON_LOW_MEMORY, importance 125","rss":3410,"pss":3290}""" + "\n")
+        Runs.tick.intValue++; Crashes.tick.intValue++
+        L.i("app", "start", extra = mapOf("soc" to "SM8750", "ort" to "1.29.0"))
+        L.i("bench", "start NEODRAGON x3 (DRAFT), thermal רגיל, battery 81%")
+        L.w("memory", "onTrimMemory level 15", extra = mapOf("avail_mb" to 1450))
+        L.e("npu", "QNN graph execute failed (error 6031)", run = "r1215-2210")
+    }
+
+    @Before fun setUp() { seed(); Jobs.active = null; Jobs.message = null; Nav.openRun = null }
+
+    @Test fun create() { Nav.tab = Tab.CREATE; shot("01-create") }
+    @Test fun createLight() { Nav.tab = Tab.CREATE; shot("01b-create-light", dark = false) }
+    @Test fun generating() {
+        Nav.tab = Tab.CREATE
+        Jobs.active = JobState(JobKind.GENERATE, "mmdit", 0.56f, "יחידה 3 מתוך 6", startedAt = System.currentTimeMillis() - 14_000)
+        shot("02-generating")
+    }
+    @Test fun models() { Nav.tab = Tab.MODELS; shot("03-models") }
+    @Test fun downloading() {
+        Nav.tab = Tab.MODELS
+        Jobs.active = JobState(JobKind.DOWNLOAD, "mmdit_s1fs.bin", 0.37f, "1712 / 4630 MB", 6, 31)
+        shot("03b-downloading")
+    }
+    @Test fun bench() { Nav.tab = Tab.BENCH; shot("04-bench") }
+    @Test fun reports() { Nav.tab = Tab.REPORTS; shot("05-reports") }
+    @Test fun runDetail() { Nav.tab = Tab.REPORTS; Nav.openRun = "r1215-2210"; shot("06-run-detail") }
+}

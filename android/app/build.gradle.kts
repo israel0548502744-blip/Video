@@ -1,0 +1,91 @@
+plugins {
+    id("com.android.application")
+    id("org.jetbrains.kotlin.android")
+    id("org.jetbrains.kotlin.plugin.compose")
+}
+
+android {
+    namespace = "com.vidzy.app"
+    compileSdk = 35
+
+    defaultConfig {
+        applicationId = "com.vidzy.app"
+        // Android 13+: Build.SOC_MODEL, ApplicationExitInfo, thermal headroom.
+        minSdk = 33
+        targetSdk = 35
+        versionCode = (System.getenv("BUILD_NUMBER") ?: "1").toInt()
+        versionName = "0.1"
+        ndk { abiFilters += "arm64-v8a" }
+        // The QNN runtime version below, shown in reports (ORT reports its own version itself).
+        buildConfigField("String", "QNN_VERSION", "\"2.51.0\"")
+    }
+
+    buildTypes {
+        release {
+            isMinifyEnabled = false
+            // A private test build: signed with the debug key so it installs over itself.
+            signingConfig = signingConfigs.getByName("debug")
+        }
+    }
+
+    buildFeatures {
+        compose = true
+        buildConfig = true
+    }
+
+    // Model graphs are memory-mapped/opened by path; never compress them.
+    androidResources { noCompress += listOf("onnx", "bin", "f32") }
+    packaging {
+        // QNN libraries must be real files on disk so the Hexagon skeleton libraries are found.
+        jniLibs {
+            useLegacyPackaging = true
+            // Only the S25's Hexagon (V79) is used: the packs are compiled for SM8750 alone.
+            // Other Hexagon versions, the legacy DSP and the GPU backend are left out (~60 MB).
+            excludes += listOf(
+                "**/libQnnHtpV66*", "**/libQnnHtpV68*", "**/libQnnHtpV69*", "**/libQnnHtpV73*",
+                "**/libQnnHtpV75*", "**/libQnnHtpV81*", "**/libQnnDsp*", "**/libQnnGpu*",
+            )
+        }
+    }
+
+    testOptions {
+        unitTests {
+            isIncludeAndroidResources = true
+            all {
+                it.systemProperty("roborazzi.test.record", "true"); it.maxHeapSize = "3g"
+                // Robolectric fetches its Android jar at test time; Central rate-limits, so use Google's mirror.
+                it.systemProperty("robolectric.dependency.repo.url", "https://maven-central.storage-download.googleapis.com/maven2")
+            }
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+    kotlinOptions { jvmTarget = "17" }
+}
+
+dependencies {
+    // ONNX Runtime with the Qualcomm QNN execution provider, the same pair Sculpzy runs TripoSG with.
+    implementation("com.microsoft.onnxruntime:onnxruntime-android-qnn:1.29.0")
+    // QNN libraries; a context binary needs a runtime at least as new as the QAIRT that compiled it.
+    implementation("com.qualcomm.qti:qnn-runtime:2.51.0")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
+
+    implementation(platform("androidx.compose:compose-bom:2024.12.01"))
+    implementation("androidx.compose.ui:ui")
+    implementation("androidx.compose.foundation:foundation")
+    implementation("androidx.compose.material3:material3")
+    implementation("androidx.compose.material:material-icons-extended")
+    implementation("androidx.activity:activity-compose:1.9.3")
+    implementation("androidx.core:core-ktx:1.15.0")
+    implementation("androidx.documentfile:documentfile:1.0.1")
+
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.robolectric:robolectric:4.14.1")
+    testImplementation("io.github.takahirom.roborazzi:roborazzi:1.32.2")
+    testImplementation("io.github.takahirom.roborazzi:roborazzi-compose:1.32.2")
+    testImplementation("androidx.compose.ui:ui-test-junit4")
+    debugImplementation("androidx.compose.ui:ui-test-manifest")
+}
