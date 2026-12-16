@@ -114,6 +114,15 @@ class Run internal constructor(val id: String, val kind: String, val model: Stri
         }
     }
 
+    /** Adds a step measured somewhere else (e.g. in the separate probe process). */
+    fun addStage(name: String, ms: Long, ok: Boolean, note: String? = null) {
+        val rss = Mem.rssMb(); val av = Mem.availMb()
+        synchronized(stages) { stages += StageRec(name, ms, ok, rss, rss, av, av, Sensors.thermal(), note) }
+        L.log(if (ok) Level.INFO else Level.ERROR, "run", "${if (ok) "✓" else "✗"} $name ${ms} ms", id, name, ms)
+        if (!ok) current = name
+        Runs.saveRunning(this)
+    }
+
     /** Notes a figure without timing a block (e.g. one MMDiT call measured elsewhere). */
     fun note(name: String, ms: Long, extra: Map<String, Any?> = emptyMap()) {
         L.log(Level.DEBUG, "run", "$name $ms ms", id, name, ms, extra)

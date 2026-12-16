@@ -108,12 +108,14 @@ fun LiveStatus(modifier: Modifier = Modifier) {
     Section(modifier) {
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
             Chip("חום: " + Sensors.thermalName(th), strong = th >= 3)
-            if (b.percent >= 0) Chip("סוללה ${b.percent}%" + if (b.charging) " · בטעינה" else "")
+            if (b.percent >= 0) Chip("סוללה ${b.percent}% · %.0f°".format(b.tempC) + if (b.charging) " · בטעינה" else "",
+                strong = b.tempC >= com.vidzy.app.engine.ThermalGuard.PAUSE_BATTERY_CHARGING_C)
             Chip("פנוי ${Fmt.mb(Mem.availMb())}")
         }
         if (b.charging) {
             Spacer(Modifier.height(6.dp))
-            Text("בזמן טעינה הטלפון חם יותר, והמדידה פחות מייצגת.", color = C.Faint, fontSize = 11.sp)
+            Text(if (com.vidzy.app.engine.ThermalGuard.chargingWarning(b.tempC, true)) "הסוללה חמה בזמן טעינה. כדאי לנתק את המטען לפני מדידה."
+                else "בזמן טעינה הטלפון חם יותר, והמדידה פחות מייצגת.", color = C.Faint, fontSize = 11.sp)
         }
     }
 }
@@ -139,8 +141,8 @@ private fun Summary(runs: List<RunRec>) {
 
 @Composable
 private fun Stat(label: String, value: String, modifier: Modifier) {
-    Column(modifier.glass().padding(12.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-        Text(value, color = C.Text, fontSize = 18.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+    Column(modifier.glass().padding(horizontal = 6.dp, vertical = 12.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+        Text(value, color = C.Text, fontSize = 16.sp, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
         Text(label, color = C.Sub, fontSize = 11.sp, maxLines = 1)
     }
 }

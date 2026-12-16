@@ -81,3 +81,44 @@ class CoreTest {
         assertEquals(42, (RunRec.parse(r.json())!!.params["seed"] as Number).toInt())
     }
 }
+
+class ThermalGuardTest {
+    private fun r(c: Float, charging: Boolean = false, head: Float = 0.5f, status: Int = 0) =
+        com.vidzy.app.engine.ThermalGuard.Reading(c, charging, head, status)
+    private val G = com.vidzy.app.engine.ThermalGuard
+    private val RUN = com.vidzy.app.engine.ThermalGuard.Action.RUN
+    private val PAUSE = com.vidzy.app.engine.ThermalGuard.Action.PAUSE
+    private val STOP = com.vidzy.app.engine.ThermalGuard.Action.STOP
+
+    @Test fun batteryThresholds() {
+        assertEquals(RUN, G.decide(r(41.9f), false))
+        assertEquals(PAUSE, G.decide(r(42f), false))
+        assertEquals(RUN, G.decide(r(39.9f, charging = false), false))
+        assertEquals(PAUSE, G.decide(r(40f, charging = true), false))   // stricter while charging
+    }
+
+    @Test fun hysteresis() {
+        // Paused at 42: 40 is not cool enough to go on, 38.9 is.
+        assertEquals(PAUSE, G.decide(r(40f), true))
+        assertEquals(PAUSE, G.decide(r(39f), true))
+        assertEquals(RUN, G.decide(r(38.9f), true))
+        // Headroom: pause at 0.95, resume only below 0.85.
+        assertEquals(PAUSE, G.decide(r(30f, head = 0.95f), false))
+        assertEquals(PAUSE, G.decide(r(30f, head = 0.9f), true))
+        assertEquals(RUN, G.decide(r(30f, head = 0.84f), true))
+    }
+
+    @Test fun unknownHeadroomAndStatus() {
+        assertEquals(RUN, G.decide(r(30f, head = Float.NaN), false))
+        assertEquals(RUN, G.decide(r(30f, head = Float.NaN), true))
+        assertEquals(PAUSE, G.decide(r(30f, status = 3), false))
+        assertEquals(STOP, G.decide(r(30f, status = 4), false))
+        assertEquals(STOP, G.decide(r(30f, status = 4), true))
+    }
+
+    @Test fun chargingWarning() {
+        assertTrue(G.chargingWarning(38f, true))
+        assertFalse(G.chargingWarning(38f, false))
+        assertFalse(G.chargingWarning(37f, true))
+    }
+}

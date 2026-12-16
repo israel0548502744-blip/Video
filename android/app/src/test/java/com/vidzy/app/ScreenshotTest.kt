@@ -72,7 +72,32 @@ class ScreenshotTest {
         L.e("npu", "QNN graph execute failed (error 6031)", run = "r1215-2210")
     }
 
-    @Before fun setUp() { seed(); Jobs.active = null; Jobs.message = null; Nav.openRun = null }
+    @Before fun setUp() { seed(); Jobs.active = null; Jobs.message = null; Jobs.pending = null; Nav.openRun = null }
+
+    private fun checkpoint() = com.vidzy.app.engine.Checkpoint("r1215-2300", "a red fox", 7, "DRAFT", 4, 7,
+        FloatArray(2048) { it * 0.5f }, FloatArray(16), FloatArray(4) { 1f },
+        listOf(com.vidzy.app.engine.Checkpoint.Lat(16, 1, 2, 2, FloatArray(64) { it.toFloat() })),
+        com.vidzy.app.engine.Checkpoint.Lat(16, 7, 2, 2, FloatArray(448)), java.util.Random(7), time = 1765800000000L)
+
+    @Test fun checkpointRoundTrip() {
+        val cp = checkpoint()
+        val expectNext = java.util.Random(7).nextGaussian()
+        com.vidzy.app.engine.Checkpoint.save(ctx, cp)
+        val back = com.vidzy.app.engine.Checkpoint.load(ctx)!!
+        org.junit.Assert.assertEquals(4, back.nextUnit)
+        org.junit.Assert.assertTrue(cp.pooled.contentEquals(back.pooled))
+        org.junit.Assert.assertTrue(cp.history[0].d.contentEquals(back.history[0].d))
+        org.junit.Assert.assertEquals(expectNext, back.rng.nextGaussian(), 0.0)   // same random sequence goes on
+        com.vidzy.app.engine.Checkpoint.clear(ctx)
+        org.junit.Assert.assertNull(com.vidzy.app.engine.Checkpoint.load(ctx))
+    }
+
+    @Test fun resumeCard() { Nav.tab = Tab.CREATE; Jobs.pending = checkpoint(); shot("01c-resume") }
+    @Test fun benchStop() {
+        Nav.tab = Tab.BENCH
+        Jobs.active = JobState(JobKind.BENCHMARK, "canary", 0.5f, "ריצה 2 מתוך 3", 1, 3)
+        shot("04b-bench-running")
+    }
 
     @Test fun create() { Nav.tab = Tab.CREATE; shot("01-create") }
     @Test fun createLight() { Nav.tab = Tab.CREATE; shot("01b-create-light", dark = false) }

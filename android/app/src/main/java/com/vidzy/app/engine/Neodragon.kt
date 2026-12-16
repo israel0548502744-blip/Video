@@ -20,7 +20,9 @@ enum class Quality(val he: String, val detail: String, val upscale: Boolean) {
     NORMAL("רגיל", "2 שניות, 640×1024, עם הגדלה פי 2", true),
 }
 
-data class GenRequest(val prompt: String, val seed: Long, val quality: Quality, val image: Bitmap? = null)
+/** [resume]: continue a cut-off generation. [checkpoint]: save the state after every unit (off in benchmarks). */
+data class GenRequest(val prompt: String, val seed: Long, val quality: Quality, val image: Bitmap? = null,
+                      val resume: Checkpoint? = null, val checkpoint: Boolean = true)
 
 data class GenResult(val video: File, val poster: Bitmap, val frames: Int, val width: Int, val height: Int, val fps: Int)
 
@@ -41,6 +43,7 @@ class Neodragon(private val ctx: Context, private val packDir: File, manifest: M
         const val PROMPT_MODIFIER = ", cinematic, realistic textures, high detail, natural colours"
         val STAGE_BIN = arrayOf("mmdit_s0fs", "mmdit_s1fs", "mmdit_s2fs")
         const val FPS = 24
+        const val MAX_COOL_MS = 5 * 60_000L
 
         /** Steps shown on the progress screen, in order. */
         val STEPS = listOf("text" to "מקודדי טקסט", "frame" to "פריים ראשון", "vae" to "קידוד הפריים",
@@ -52,18 +55,37 @@ class Neodragon(private val ctx: Context, private val packDir: File, manifest: M
 
     data class Progress(val step: String, val fraction: Float, val detail: String)
 
-    /** Heat: pause while the phone is very hot, stop (with a suggestion) if it stays hot or turns critical. */
-    private fun thermalGate(run: Run, checkCancel: () -> Unit) {
-        var s = Sensors.thermal()
-        if (s >= 4) throw ThermalStop("הטלפון חם מדי (${Sensors.thermalName(s)}). כדאי לחכות שיתקרר או לבחור טיוטה")
-        if (s < 3) return
-        L.w("thermal", "pausing: thermal ${Sensors.thermalName(s)}", run.id)
-        run.stage("המתנה לקירור") {
-            val until = System.currentTimeMillis() + 60_000
-            while (s >= 3 && System.currentTimeMillis() < until) { checkCancel(); Thread.sleep(2000); s = Sensors.thermal() }
+    /**
+     * Heat guard between diffusion steps (ThermalGuard): pause while the battery or the forecast is
+     * too hot, honestly shown as "cooling"; stop when Android reports critical heat, or after
+     * [MAX_COOL_MS] without cooling down.
+     */
+    private fun thermalGate(run: Run, checkCancel: () -> Unit, onProgress: (Progress) -> Unit, step: String, fraction: Float) {
+        var r = Sensors.reading()
+        when (ThermalGuard.decide(r, paused = false)) {
+            ThermalGuard.Action.RUN -> return
+            ThermalGuard.Action.STOP -> throw ThermalStop("הטלפון חם מדי (${Sensors.thermalName(r.status)}). כדאי לחכות שיתקרר")
+            ThermalGuard.Action.PAUSE -> {}
         }
-        if (s >= 3) throw ThermalStop("הטלפון נשאר חם מאוד דקה שלמה. כדאי לחכות או לבחור טיוטה")
-        L.i("thermal", "cooled down to ${Sensors.thermalName(s)}, continuing", run.id)
+        L.w("thermal", "pausing: ${ThermalGuard.reason(r)}", run.id,
+            mapOf("battery_c" to r.batteryC, "headroom" to r.headroom, "status" to r.status, "charging" to r.charging))
+        run.stage("המתנה לקירור", ThermalGuard.reason(r)) {
+            val until = System.currentTimeMillis() + MAX_COOL_MS
+            while (true) {
+                onProgress(Progress(step, fraction, "עוצר לקירור: ${ThermalGuard.reason(r)}" +
+                    if (r.charging) ". כדאי לנתק את המטען" else ""))
+                checkCancel()
+                Thread.sleep(3000)
+                r = Sensors.reading()
+                when (ThermalGuard.decide(r, paused = true)) {
+                    ThermalGuard.Action.RUN -> break
+                    ThermalGuard.Action.STOP -> throw ThermalStop("הטלפון חם מדי (${Sensors.thermalName(r.status)}). כדאי לחכות שיתקרר")
+                    ThermalGuard.Action.PAUSE -> if (System.currentTimeMillis() > until)
+                        throw ThermalStop("הטלפון לא התקרר תוך ${MAX_COOL_MS / 60_000} דקות. אפשר להמשיך מאותה נקודה אחר כך")
+                }
+            }
+        }
+        L.i("thermal", "cooled down (battery %.1f°C), continuing".format(r.batteryC), run.id)
     }
 
     fun generate(req: GenRequest, run: Run, out: File, checkCancel: () -> Unit, onProgress: (Progress) -> Unit): GenResult {
@@ -76,7 +98,6 @@ class Neodragon(private val ctx: Context, private val packDir: File, manifest: M
         val H = vs.getInt("video_height") / 8
         val W = vs.getInt("video_width") / 8
         val full = req.prompt + vs.optString("prompt_modifier", PROMPT_MODIFIER)
-        val rng = Random(req.seed)
         val chol = vs.getJSONArray("block_noise_chol").let { a ->
             Array(4) { i -> a.getJSONArray(i).let { r -> FloatArray(4) { r.getDouble(it).toFloat() } } }
         }
@@ -85,73 +106,93 @@ class Neodragon(private val ctx: Context, private val packDir: File, manifest: M
         val stageT = vs.getJSONArray("stage_timestep").let { a -> FloatArray(a.length()) { a.getDouble(it).toFloat() } }
         fun ints(a: IntArray) = FloatArray(a.size) { a[it].toFloat() }
 
-        // ---- 1. text ---------------------------------------------------------------------
-        onProgress(Progress("text", 0f, "CLIP + DistilT5"))
-        val clipTok = run.stage("טוקנייזרים") { ClipTokenizer(packDir) }
-        val (pooled, context, t5mask) = run.stage("מקודדי טקסט") {
-            val idsL = clipTok.encode(full, AppAssets.config.getInt("pad_id_clip_l"), 77)
-            val idsG = clipTok.encode(full, AppAssets.config.getInt("pad_id_clip_g"), 77)
-            val pooledL = cache.run("cliplp", mapOf("input_ids" to ints(idsL)), run).values.first { it.size == 768 }
-            val pooledG = cache.run("clipg", mapOf("input_ids" to ints(idsG)), run).values.first { it.size == 1280 }
-            cache.release("cliplp", keepIfRoom = true)
-            val pooled = FloatArray(2048)
-            System.arraycopy(pooledL, 0, pooled, 0, 768)
-            System.arraycopy(pooledG, 0, pooled, 768, 1280)
-            val (t5ids, t5mask) = T5Tokenizer(packDir).encode(full)
-            L.d("neodragon", "t5 tokens ${t5mask.count { it > 0f }}", run.id)
-            val promptEmbeds = cache.run("distilt5f", mapOf("attention_mask" to t5mask, "input_ids" to ints(t5ids)), run).values.first()
-            cache.release("distilt5f", keepIfRoom = true)
-            val context = cache.run("ctxadaptfp16", mapOf("prompt_embeds" to promptEmbeds), run).values.first()
-            cache.release("ctxadaptfp16", keepIfRoom = true)
-            Triple(pooled, context, t5mask)
-        }
-        checkCancel()
+        val cp = req.resume
+        val pooled: FloatArray; val context: FloatArray; val t5mask: FloatArray
+        val history = ArrayList<Latent>()
+        val noise: Latent
+        val rng: Random
+        var firstUnit = startUnit
+        if (cp == null) {
+            rng = Random(req.seed)
+            // ---- 1. text ---------------------------------------------------------------------
+            onProgress(Progress("text", 0f, "CLIP + DistilT5"))
+            val clipTok = run.stage("טוקנייזרים") { ClipTokenizer(packDir) }
+            val (pooled0, context0, t5mask0) = run.stage("מקודדי טקסט") {
+                val idsL = clipTok.encode(full, AppAssets.config.getInt("pad_id_clip_l"), 77)
+                val idsG = clipTok.encode(full, AppAssets.config.getInt("pad_id_clip_g"), 77)
+                val pooledL = cache.run("cliplp", mapOf("input_ids" to ints(idsL)), run).values.first { it.size == 768 }
+                val pooledG = cache.run("clipg", mapOf("input_ids" to ints(idsG)), run).values.first { it.size == 1280 }
+                cache.release("cliplp", keepIfRoom = true)
+                val pooled = FloatArray(2048)
+                System.arraycopy(pooledL, 0, pooled, 0, 768)
+                System.arraycopy(pooledG, 0, pooled, 768, 1280)
+                val (t5ids, t5mask) = T5Tokenizer(packDir).encode(full)
+                L.d("neodragon", "t5 tokens ${t5mask.count { it > 0f }}", run.id)
+                val promptEmbeds = cache.run("distilt5f", mapOf("attention_mask" to t5mask, "input_ids" to ints(t5ids)), run).values.first()
+                cache.release("distilt5f", keepIfRoom = true)
+                val context = cache.run("ctxadaptfp16", mapOf("prompt_embeds" to promptEmbeds), run).values.first()
+                cache.release("ctxadaptfp16", keepIfRoom = true)
+                Triple(pooled, context, t5mask)
+            }
+            checkCancel()
 
-        // ---- 2. conditioning temb per stage (host, fp32: sinusoids stay out of the graphs) --
+
+            // ---- 3. first frame -> unit-0 latent ---------------------------------------------
+            val firstBmp: Bitmap = if (req.image != null) {
+                onProgress(Progress("frame", 1f, "התמונה שלך"))
+                L.i("neodragon", "first frame: user image (SSD-1B skipped)", run.id)
+                req.image
+            } else {
+                onProgress(Progress("frame", 0f, "SSD-1B"))
+                run.stage("פריים ראשון (SSD-1B)") { firstFrame(full, req.seed, run, clipTok) { i, n -> onProgress(Progress("frame", i / n.toFloat(), "צעד $i מתוך $n")) } }
+            }
+            // Free the first-frame graphs before the MMDiT maps three ~1.5 GB stages.
+            for (n in listOf("ssd1bunet", "ssd1bvaedec", "clipl", "clipg")) cache.release(n)
+            checkCancel()
+
+            onProgress(Progress("vae", 0f, ""))
+            val firstLatent = run.stage("קידוד הפריים (VAE)") {
+                val img = bitmapToChw(firstBmp, vs.getInt("video_width"), vs.getInt("video_height"))
+                val moments = cache.run("vaeenc", mapOf("image" to img), run).values.first()
+                cache.release("vaeenc", keepIfRoom = true)
+                // moments = [mean | logvar]; the reference samples from the distribution.
+                val nLat = latC * H * W
+                val lat = Latent(latC, 1, H, W)
+                for (i in 0 until nLat) {
+                    val std = kotlin.math.exp(0.5 * moments[nLat + i]).toFloat()
+                    lat.d[i] = moments[i] + std * rng.nextGaussian().toFloat()
+                }
+                val sf = vs.getDouble("vae_scale_factor").toFloat()
+                val sh = vs.getDouble("vae_shift_factor").toFloat()
+                for (i in lat.d.indices) lat.d[i] = (lat.d[i] - sh) * sf
+                lat
+            }
+
+            pooled = pooled0; context = context0; t5mask = t5mask0
+            val noiseFull = Latent(latC, numUnits, H, W).also { l -> for (i in l.d.indices) l.d[i] = rng.nextGaussian().toFloat() }
+            noise = downsampleNoise2x(noiseFull, numStages - 1)
+            history.add(firstLatent)
+        } else {
+            L.i("resume", "continuing ${cp.runId} from unit ${cp.nextUnit}/${cp.numUnits}", run.id)
+            onProgress(Progress("text", 1f, "ממשיך מאיפה שנעצר"))
+            pooled = cp.pooled; context = cp.context; t5mask = cp.t5mask
+            rng = cp.rng
+            noise = cp.noise.latent()
+            cp.history.forEach { history.add(it.latent()) }
+            firstUnit = cp.nextUnit
+            run.note("resume_from_unit", cp.nextUnit.toLong())
+        }
+        // Conditioning temb per stage (host, fp32: the sinusoids stay out of the graphs).
         val temb = FloatArray(numStages * 1536).also { buf ->
             for (s in 0 until numStages) hostTemb(stageT[s], pooled).copyInto(buf, s * 1536)
         }
 
-        // ---- 3. first frame -> unit-0 latent ---------------------------------------------
-        val firstBmp: Bitmap = if (req.image != null) {
-            onProgress(Progress("frame", 1f, "התמונה שלך"))
-            L.i("neodragon", "first frame: user image (SSD-1B skipped)", run.id)
-            req.image
-        } else {
-            onProgress(Progress("frame", 0f, "SSD-1B"))
-            run.stage("פריים ראשון (SSD-1B)") { firstFrame(full, req.seed, run, clipTok) { i, n -> onProgress(Progress("frame", i / n.toFloat(), "צעד $i מתוך $n")) } }
-        }
-        // Free the first-frame graphs before the MMDiT maps three ~1.5 GB stages.
-        for (n in listOf("ssd1bunet", "ssd1bvaedec", "clipl", "clipg")) cache.release(n)
-        checkCancel()
-
-        onProgress(Progress("vae", 0f, ""))
-        val firstLatent = run.stage("קידוד הפריים (VAE)") {
-            val img = bitmapToChw(firstBmp, vs.getInt("video_width"), vs.getInt("video_height"))
-            val moments = cache.run("vaeenc", mapOf("image" to img), run).values.first()
-            cache.release("vaeenc", keepIfRoom = true)
-            // moments = [mean | logvar]; the reference samples from the distribution.
-            val nLat = latC * H * W
-            val lat = Latent(latC, 1, H, W)
-            for (i in 0 until nLat) {
-                val std = kotlin.math.exp(0.5 * moments[nLat + i]).toFloat()
-                lat.d[i] = moments[i] + std * rng.nextGaussian().toFloat()
-            }
-            val sf = vs.getDouble("vae_scale_factor").toFloat()
-            val sh = vs.getDouble("vae_shift_factor").toFloat()
-            for (i in lat.d.indices) lat.d[i] = (lat.d[i] - sh) * sf
-            lat
-        }
-
         // ---- 4. autoregressive loop -------------------------------------------------------
-        val noiseFull = Latent(latC, numUnits, H, W).also { l -> for (i in l.d.indices) l.d[i] = rng.nextGaussian().toFloat() }
-        val noise = downsampleNoise2x(noiseFull, numStages - 1)
-        val history = ArrayList<Latent>().apply { add(firstLatent) }
         val totalCalls = (numUnits - startUnit) * numStages
-        var call = 0
-        for (unit in startUnit until numUnits) {
+        var call = (firstUnit - startUnit) * numStages
+        for (unit in firstUnit until numUnits) {
             checkCancel()
-            thermalGate(run, checkCancel)
+            thermalGate(run, checkCancel, onProgress, "mmdit", call / totalCalls.toFloat())
             val lat = run.stage("MMDiT יחידה $unit") {
                 val pyr = pyramid(Latent.catTime(history), numStages)
                 var lat = noise.slice(unit, unit + 1)
@@ -172,6 +213,10 @@ class Neodragon(private val ctx: Context, private val packDir: File, manifest: M
                 lat
             }
             history.add(lat)
+            if (req.checkpoint && unit + 1 < numUnits) run.stage("שמירת נקודת המשך") {
+                Checkpoint.save(ctx, Checkpoint(run.id, req.prompt, req.seed, req.quality.name, unit + 1, numUnits,
+                    pooled, context, t5mask, history.map { Checkpoint.Lat.of(it) }, Checkpoint.Lat.of(noise), rng))
+            }
         }
         for (n in STAGE_BIN) cache.release(n, keepIfRoom = true)
         checkCancel()

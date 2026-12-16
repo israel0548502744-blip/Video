@@ -41,9 +41,9 @@ jobs:
           TAG: apk-${{ github.run_number }}
           BRANCH: ${{ github.ref_name }}
         run: |
-          printf 'Install Vidzy.apk on the Galaxy S25 (allow installing from unknown sources).\nFirst check: Benchmark tab, NPU check, 3 runs.\nBuilt from %s @ %s.\n' "$BRANCH" "${{ github.sha }}" > notes.txt
+          printf 'מתקינים את Vidzy.apk בטלפון (לאשר התקנה ממקור לא ידוע).\nבדיקה ראשונה: מסך מדידה, בדיקת NPU, 3 ריצות.\nנבנה מהענף %s, גרסה %s.\n' "$BRANCH" "${GITHUB_SHA::7}" > notes.txt
           gh release create "$TAG" Vidzy.apk --target "${{ github.sha }}" \
-            --title "Vidzy build ${{ github.run_number }}" --notes-file notes.txt --latest
+            --title "Vidzy בנייה ${{ github.run_number }}" --notes-file notes.txt --latest
 
       - name: Keep the screenshots
         if: always()

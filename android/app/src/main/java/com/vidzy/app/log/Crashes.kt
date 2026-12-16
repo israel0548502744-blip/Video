@@ -50,6 +50,9 @@ object Crashes {
         readExitInfo()
     }
 
+    /** Reads exits that happened during this session too (the NPU check's process). */
+    fun refresh() { runCatching { readExitInfo() }; tick.intValue++ }
+
     private fun readExitInfo() {
         val am = ctx.getSystemService(ActivityManager::class.java) ?: return
         val prefs = ctx.getSharedPreferences("crashes", Context.MODE_PRIVATE)
@@ -59,7 +62,8 @@ object Crashes {
         for (x in exits.sortedBy { it.timestamp }) {
             if (x.timestamp <= seen) continue
             newest = maxOf(newest, x.timestamp)
-            val (kind, he) = describe(x) ?: continue
+            val (kind, he0) = describe(x) ?: continue
+            val he = if (x.processName.endsWith(":probe")) "$he0 (תהליך בדיקת ה-NPU)" else he0
             val trace = when (x.reason) {
                 ApplicationExitInfo.REASON_ANR, ApplicationExitInfo.REASON_CRASH_NATIVE ->
                     runCatching { x.traceInputStream?.bufferedReader()?.useLines { it.take(200).joinToString("\n") } }.getOrNull()

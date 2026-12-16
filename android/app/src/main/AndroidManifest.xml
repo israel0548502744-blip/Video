@@ -34,6 +34,11 @@
         </activity>
 
         <!-- Generation (mediaProcessing, Android 15: 6 h per 24 h) and pack downloads (dataSync). -->
+        <!-- The NPU check runs in its own process: if the NPU driver crashes, the app survives and reports it. -->
+        <service
+            android:name=".engine.ProbeService"
+            android:exported="false"
+            android:process=":probe" />
         <service
             android:name=".WorkService"
             android:exported="false"

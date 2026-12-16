@@ -1,5 +1,13 @@
 # Handoff
 
+## Milestones
+
+| build | what | verified |
+|---|---|---|
+| apk-1 | app, Neodragon engine, benchmark, reports, NPU canary | CI build + 16 tests + screenshots; not on a phone |
+| apk-2 | heat guard (battery 42/40 °C, headroom 0.95, resume <39 °C/0.85), resume after kill, memory watcher (60 MB), OOM handling, NPU check in a separate process, stoppable benchmark, Hebrew release notes | CI build + 23 tests + screenshots; not on a phone |
+
+
 State as of the first local commit. Nothing has run on a phone yet.
 
 ## What was verified

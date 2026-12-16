@@ -18,6 +18,7 @@ import androidx.compose.material.icons.rounded.Casino
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Image
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedTextField
@@ -72,7 +73,20 @@ fun CreateScreen() {
             NavRow(Icons.Rounded.Download, "המודל עוד לא מותקן", "הורדה או ייבוא במסך המודלים") { Nav.go(Tab.MODELS) }
         }
 
+        ChargingWarning()
+
         val running = Jobs.active
+        Jobs.pending?.let { cp ->
+            if (running == null) Section(Modifier.enter(1), title = "יצירה שנקטעה") {
+                Text("נעצרה אחרי ${cp.nextUnit} מתוך ${cp.numUnits} יחידות (${Fmt.date(cp.time)}). אפשר להמשיך מאותה נקודה.",
+                    color = C.Sub, fontSize = 13.sp)
+                Spacer(Modifier.height(10.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    PrimaryButton("להמשיך", Modifier.weight(1f), icon = Icons.Rounded.PlayArrow, enabled = ready) { Jobs.resume(ctx) }
+                    SoftButton("למחוק", Modifier.weight(1f), icon = Icons.Rounded.Close) { Jobs.dropPending(ctx) }
+                }
+            }
+        }
         if (running?.kind == JobKind.GENERATE) {
             GenerateProgress()
         } else {
@@ -158,13 +172,25 @@ private fun GenerateProgress() {
     }
 }
 
+/** Looping silent player. Released when it leaves the screen, so no player is kept alive in the background. */
 @Composable
 fun VideoPlayer(file: java.io.File, modifier: Modifier) {
     AndroidView({ c ->
         VideoView(c).apply { setOnPreparedListener { it.isLooping = true; it.setVolume(0f, 0f); start() } }
     }, modifier, update = { v ->
         if (v.tag != file.path) { v.tag = file.path; v.setVideoPath(file.path) }
-    })
+    }, onRelease = { v -> v.stopPlayback(); v.setOnPreparedListener(null); v.tag = null })
+}
+
+/** Heavy work while charging heats the battery: suggest unplugging. */
+@Composable
+fun ChargingWarning() {
+    rememberNow(5000)
+    val b = com.vidzy.app.log.Sensors.battery()
+    if (com.vidzy.app.engine.ThermalGuard.chargingWarning(b.tempC, b.charging)) Section {
+        Text("הטלפון בטעינה והסוללה ב-%.0f מעלות. טעינה בזמן יצירה מחממת עוד יותר; כדאי לנתק את המטען.".format(b.tempC),
+            color = C.Text, fontSize = 13.sp)
+    }
 }
 
 @Composable

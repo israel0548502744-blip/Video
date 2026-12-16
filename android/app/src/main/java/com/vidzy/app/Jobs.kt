@@ -6,7 +6,9 @@ import android.net.Uri
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import com.vidzy.app.engine.Checkpoint
 import com.vidzy.app.engine.Canary
+import com.vidzy.app.engine.Probe
 import com.vidzy.app.engine.GenRequest
 import com.vidzy.app.engine.GenResult
 import com.vidzy.app.engine.Neodragon
@@ -109,20 +111,56 @@ object Jobs {
 
     // ---- generate --------------------------------------------------------------------------
 
-    fun generate(ctx: Context, prompt: String, seed: Long, quality: Quality, image: Bitmap?) = launch(ctx, JobKind.GENERATE) {
-        val params = mapOf("prompt" to Prefs.promptForLog(prompt), "seed" to seed, "quality" to quality.name,
-            "mode" to if (image != null) "image" else "text")
+    /** A generation that was cut off (the app was killed, or it stopped for heat) and can go on. */
+    var pending by mutableStateOf<Checkpoint?>(null); internal set
+
+    fun loadPending(ctx: Context) { pending = Checkpoint.load(ctx) }
+    fun dropPending(ctx: Context) { Checkpoint.clear(ctx); pending = null; L.i("resume", "checkpoint dropped by user") }
+
+    fun generate(ctx: Context, prompt: String, seed: Long, quality: Quality, image: Bitmap?) =
+        runGenerate(ctx, GenRequest(prompt, seed, quality, image), image != null)
+
+    fun resume(ctx: Context) {
+        val cp = pending ?: return
+        runGenerate(ctx, GenRequest(cp.prompt, cp.seed, Quality.valueOf(cp.quality), null, resume = cp), false)
+    }
+
+    private fun runGenerate(ctx: Context, req: GenRequest, fromImage: Boolean) = launch(ctx, JobKind.GENERATE) {
+        val params = mapOf("prompt" to Prefs.promptForLog(req.prompt), "seed" to req.seed, "quality" to req.quality.name,
+            "mode" to if (fromImage) "image" else "text", "resumed_from" to req.resume?.runId)
         val (rec, res) = Runs.track("generate", "neodragon", params) { run ->
             withContext(Dispatchers.Default) {
                 val e = engineFor(ctx)
-                e.generate(GenRequest(prompt, seed, quality, image), run, videoFile(ctx, run.id), cancelCheck()) { p ->
+                e.generate(req, run, videoFile(ctx, run.id), cancelCheck()) { p ->
                     update(JobState(JobKind.GENERATE, p.step, p.fraction, p.detail))
                 }
             }
         }
         lastRun = rec
+        // Keep the checkpoint when heat stopped the run (it can go on later); drop it otherwise.
+        if (rec.status != Status.THERMAL) Checkpoint.clear(ctx)
+        loadPending(ctx)
+        afterFailure(rec)
         if (res != null) lastVideo = res
-        else message = rec.error ?: rec.status.he
+        else message = when (rec.status) {
+            Status.THERMAL -> (rec.error?.substringAfter(": ") ?: rec.status.he) + ". אפשר להמשיך מהמסך הראשי"
+            Status.CANCELLED -> "היצירה בוטלה"
+            else -> friendly(rec)
+        }
+    }
+
+    /** Out of memory: close every loaded graph so the app stays alive, and say so plainly. */
+    private fun afterFailure(rec: RunRec) {
+        if (rec.error?.startsWith("OutOfMemoryError") == true) {
+            L.e("memory", "out of memory in '${rec.failedStage}': closing the engine", run = rec.id)
+            engine?.close(); engine = null; enginePack = null
+            System.gc()
+        }
+    }
+
+    private fun friendly(rec: RunRec): String = when {
+        rec.error?.startsWith("OutOfMemoryError") == true -> "נגמר הזיכרון בשלב \"${rec.failedStage}\". סגרתי את המודל כדי לשחרר זיכרון. כדאי לסגור אפליקציות אחרות ולנסות שוב"
+        else -> "היצירה נכשלה" + (rec.failedStage?.let { " בשלב \"$it\"" } ?: "") + ". הפרטים במסך דוחות"
     }
 
     // ---- benchmark -------------------------------------------------------------------------
@@ -148,12 +186,21 @@ object Jobs {
                 withContext(Dispatchers.Default) {
                     when (target) {
                         BenchTarget.CANARY -> {
-                            update(JobState(JobKind.BENCHMARK, "canary", 0.5f, "ריצה ${i + 1} מתוך $count", i, count))
-                            val r = Canary.run(ctx, run)
+                            update(JobState(JobKind.BENCHMARK, "canary", 0.5f, "בדיקת NPU בתהליך נפרד", i, count))
+                            val t0 = System.currentTimeMillis()
+                            val r = try { Probe.canary(ctx) } catch (e: Exception) {
+                                if (e !is kotlinx.coroutines.CancellationException || e is kotlinx.coroutines.TimeoutCancellationException)
+                                    run.addStage("בדיקת NPU (תהליך נפרד)", System.currentTimeMillis() - t0, false, e.message)
+                                if (e is com.vidzy.app.engine.ProbeCrashed) { delay(1500); com.vidzy.app.log.Crashes.refresh() }
+                                if (e is kotlinx.coroutines.TimeoutCancellationException) throw IllegalStateException("בדיקת ה-NPU לא הסתיימה תוך 3 דקות")
+                                throw e
+                            }
+                            run.addStage("טעינת canary ל-NPU", r.loadMs, true)
+                            run.addStage("הרצת canary ×${r.execMs.size}", r.execMs.sum(), r.ok, "חציון ${r.medianMs} מ\"ש · SNR %.1f dB".format(r.snrDb))
                             if (!r.ok) throw IllegalStateException("תוצאת ה-NPU לא תואמת (SNR %.1f dB)".format(r.snrDb))
                             r
                         }
-                        BenchTarget.NEODRAGON -> engineFor(ctx).generate(GenRequest(BENCH_PROMPT, BENCH_SEED, quality, null), run,
+                        BenchTarget.NEODRAGON -> engineFor(ctx).generate(GenRequest(BENCH_PROMPT, BENCH_SEED, quality, null, checkpoint = false), run,
                             videoFile(ctx, run.id), cancelCheck()) { p ->
                             update(JobState(JobKind.BENCHMARK, p.step, p.fraction, p.detail, i, count))
                         }.also { lastVideo = it }
@@ -161,7 +208,8 @@ object Jobs {
                 }
             }
             lastRun = rec
-            if (rec.status != Status.OK) { message = rec.error ?: rec.status.he; break }
+            afterFailure(rec)
+            if (rec.status != Status.OK) { message = if (rec.status == Status.CANCELLED) "המדידה נעצרה" else rec.error ?: rec.status.he; break }
             if (res == null) break
         }
         L.i("bench", "series done, thermal ${Sensors.thermalName()}, battery ${Sensors.battery().percent}%")

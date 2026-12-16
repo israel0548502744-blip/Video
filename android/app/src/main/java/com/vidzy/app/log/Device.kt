@@ -28,6 +28,26 @@ object Mem {
 
     fun heapMb(): Long = Runtime.getRuntime().let { (it.totalMemory() - it.freeMemory()) shr 20 }
     fun nativeMb(): Long = android.os.Debug.getNativeHeapAllocatedSize() shr 20
+
+    /** Logs a line whenever the app's memory moved by more than [STEP_MB] since the last line, to see a climb before Android kills the app. */
+    const val STEP_MB = 60L
+    @Volatile private var watching = false
+    fun startWatch() {
+        if (watching) return
+        watching = true
+        Thread({
+            var last = rssMb()
+            while (true) {
+                Thread.sleep(2000)
+                val now = rssMb()
+                if (kotlin.math.abs(now - last) > STEP_MB) {
+                    L.i("memory", "rss ${last} -> ${now} MB", extra = mapOf("heap_mb" to heapMb(), "native_mb" to nativeMb(),
+                        "avail_mb" to availMb(), "low" to lowMemory()))
+                    last = now
+                }
+            }
+        }, "vidzy-memwatch").apply { isDaemon = true; priority = Thread.MIN_PRIORITY }.start()
+    }
 }
 
 /** Heat and battery, read between stages. */
@@ -40,7 +60,22 @@ object Sensors {
     fun thermal(): Int = pm?.currentThermalStatus ?: -1
 
     /** Forecast of thermal headroom in 10 s (1.0 = throttling starts); NaN when the phone doesn't say. */
-    fun headroom(): Float = runCatching { pm?.getThermalHeadroom(10) ?: Float.NaN }.getOrDefault(Float.NaN)
+    fun headroom(): Float = synchronized(this) {
+        // Android returns NaN when asked more than about once a second: keep the last answer.
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (now - headroomAt >= 1100) {
+            lastHeadroom = runCatching { pm?.getThermalHeadroom(10) ?: Float.NaN }.getOrDefault(Float.NaN)
+            headroomAt = now
+        }
+        lastHeadroom
+    }
+    private var headroomAt = -10_000L
+    private var lastHeadroom = Float.NaN
+
+    /** Everything the heat guard looks at, in one reading. */
+    fun reading(): com.vidzy.app.engine.ThermalGuard.Reading = battery().let { b ->
+        com.vidzy.app.engine.ThermalGuard.Reading(b.tempC, b.charging, headroom(), thermal())
+    }
 
     fun thermalName(s: Int = thermal()): String = when (s) {
         0 -> "תקין"; 1 -> "חמים"; 2 -> "חם"; 3 -> "חם מאוד"; 4 -> "קריטי"; 5 -> "חירום"; 6 -> "כיבוי"; else -> "לא ידוע"

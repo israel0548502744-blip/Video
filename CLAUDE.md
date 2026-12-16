@@ -1,6 +1,9 @@
 # Vidzy: working notes for Claude
 
-- Talk to the user in Hebrew. UI strings are Hebrew, RTL.
+- Talk to the user in Hebrew only, simple and clear: they don't read English (links and code are the only exception). UI strings are Hebrew, RTL.
+- Read docs/KNOWLEDGE.md (lessons from Sculpzy) before changing the engine, memory handling, heat, logging or tests.
+- Licenses: the user decided (2026-12-16) to build all four researched models (Neodragon, MobileWan, Wan 2.2 5B, Wan 2.1 1.3B) first and check licenses later. Before any public release, every part (code, weights, text encoder, VAE, upscaler) needs a license check with evidence in docs/legal-evidence/.
+- Every pushed build gets a release tag apk-N from CI; after a push, wait for CI and give the user the direct link.
 - Git: local commits only. **Never push without the user's explicit approval.** Branch `claude/loving-gates-skffk9`.
 - Look: Sculpzy's design language in black and white only. No color anywhere; errors are shown with
   inverted (white) chips and icons. All components are in `ui/Theme.kt`; reuse them.

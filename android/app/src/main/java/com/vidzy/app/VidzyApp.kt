@@ -12,6 +12,12 @@ import com.vidzy.app.log.Sensors
 class VidzyApp : Application() {
     override fun onCreate() {
         super.onCreate()
+        if (getProcessName().endsWith(":probe")) {
+            // The NPU check's own process: no log files, run records or crash files from here
+            // (two processes writing them would clash). Results go back to the main process.
+            Mem.init(this); Sensors.init(this)
+            return
+        }
         L.init(this)
         Mem.init(this)
         Sensors.init(this)
@@ -19,6 +25,8 @@ class VidzyApp : Application() {
         Crashes.init(this)
         Runs.init(this)
         L.i("app", "start", extra = Device.info(this))
+        Mem.startWatch()
+        Jobs.loadPending(this)
     }
 
     override fun onTrimMemory(level: Int) {

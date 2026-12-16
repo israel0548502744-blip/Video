@@ -25,6 +25,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.vidzy.app.JobKind
 import com.vidzy.app.Jobs
 import com.vidzy.app.Nav
 import com.vidzy.app.Tab
@@ -52,6 +53,25 @@ fun AppRoot() {
                 Jobs.message?.let { MessageBanner(it, Modifier.align(Alignment.TopCenter)) }
             }
             BottomBar()
+        }
+        if (Jobs.active?.kind == JobKind.BENCHMARK) BenchStopOverlay()
+    }
+}
+
+/**
+ * While a benchmark runs, the whole screen is a stop button: a touch anywhere, Back, or leaving
+ * the app (MainActivity.onStop) stops it. The measurement must never trap the user.
+ */
+@Composable
+private fun BenchStopOverlay() {
+    val s = Jobs.active ?: return
+    androidx.activity.compose.BackHandler { Jobs.cancel() }
+    Box(Modifier.fillMaxSize().background(C.veil(0)).pressable { Jobs.cancel() }, contentAlignment = Alignment.BottomCenter) {
+        Row(Modifier.padding(16.dp).padding(bottom = 80.dp).fillMaxWidth().clip(CircleShape).background(C.Text)
+            .padding(horizontal = 18.dp, vertical = 14.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text("מדידה רצה (${s.index + 1}/${s.count}) · נגיעה בכל מקום עוצרת", color = C.OnPrimary, fontSize = 14.sp,
+                fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+            Icon(Icons.Rounded.Close, null, tint = C.OnPrimary, modifier = Modifier.size(20.dp))
         }
     }
 }
